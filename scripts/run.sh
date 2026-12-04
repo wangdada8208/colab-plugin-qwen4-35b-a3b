@@ -2,13 +2,11 @@
 # Colab Playground worker for unsloth/Qwen4-35B-A3B-GGUF on an L4 runtime.
 set -euo pipefail
 
+QWEN4_RUN_VERSION="0.4.0"
 RUN_DIR="${PLUGIN_RUN_DIR:-/tmp/qwen4-plugin-run}"
 STATUS_FILE="${PLUGIN_STATUS_FILE:-$RUN_DIR/status.json}"
 HEARTBEAT_FILE="${PLUGIN_HEARTBEAT:-$RUN_DIR/heartbeat}"
 DRIVE_DIR="${PLUGIN_DRIVE_DIR:-}"
-if [ -z "$DRIVE_DIR" ] && [ -d "/content/drive/MyDrive" ]; then
-  DRIVE_DIR="/content/drive/MyDrive"
-fi
 if [ -n "${PLUGIN_HF_TOKEN:-}" ]; then
   export HF_TOKEN="$PLUGIN_HF_TOKEN"
 fi
@@ -26,8 +24,8 @@ esac
 CONTEXT_SIZE="${PLUGIN_INPUT_CONTEXT_SIZE:-262144}"
 PARALLEL="${PLUGIN_INPUT_PARALLEL:-1}"
 case "$PARALLEL" in
-  1|2|3|4) ;;
-  *) echo "parallel must be 1, 2, 3, or 4 (got: $PARALLEL)"; exit 2 ;;
+  1|2|4) ;;
+  *) echo "parallel must be 1, 2, or 4 (got: $PARALLEL)"; exit 2 ;;
 esac
 QUANT="${PLUGIN_INPUT_QUANT:-UD-IQ4_XS}"
 MOE_MODE="${PLUGIN_INPUT_MOE_MODE:-auto}"
@@ -40,7 +38,7 @@ API_PORT="${PLUGIN_INPUT_API_PORT:-8000}"
 
 bool_enabled() {
   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-    0|false|no|off) return 1 ;;
+    ""|0|false|no|off) return 1 ;;
     *) return 0 ;;
   esac
 }
@@ -83,30 +81,30 @@ SERVER_LOG="$RUN_DIR/server.log"
 
 mkdir -p "$RUN_DIR"
 API_KEY_INPUT="${PLUGIN_INPUT_API_KEY:-}"
-API_KEY_INPUT=$(printf '%s' "$API_KEY_INPUT" | tr -d '\r\n')
-if [ -n "$API_KEY_INPUT" ]; then
-  if printf '%s' "$API_KEY_INPUT" | grep -q '[[:space:]]'; then
-    echo "api_key must be a single-line ASCII string without spaces"
-    exit 2
-  fi
-  API_KEY="$API_KEY_INPUT"
-  API_KEY_GENERATED=0
-else
-  API_KEY="sk-qwen4-$(python3 -c 'import secrets; print(secrets.token_hex(18))')"
-  API_KEY_GENERATED=1
-fi
-printf '%s' "$API_KEY" > "$RUN_DIR/api-key"
-chmod 600 "$RUN_DIR/api-key" 2>/dev/null || true
+API_KEY=""
+API_KEY_SOURCE="unresolved"
+API_KEY_PERSISTED=0
 HB_PID=""
 SERVER_PID=""
 TUNNEL_PID=""
 TUNNEL_LOG="$RUN_DIR/cloudflared.log"
 PUBLIC_URL=""
+PUBLIC_API_BASE=""
 CURRENT_STAGE="check"
 CACHE_MODE="unknown"
+DRIVE_CONNECTED=0
+BUILD_MODE="unknown"
+CLOUDFLARED_SOURCE="unknown"
 GPU_NAME="unknown"
 GPU_MEM_MIB="0"
+GPU_USED="0"
+MEM_LINE="unknown"
+TPS="0"
+NCTX_SLOT="$CONTEXT_SIZE"
 STOPPING=0
+TUNNEL_BACKOFF=15
+TUNNEL_RETRY_AFTER=0
+TUNNEL_RECONNECTING=0
 FINAL_MOE_MODE="$MOE_MODE"
 FINAL_N_CPU_MOE="$N_CPU_MOE"
 FINAL_MOE_CACHE_MIB="$MOE_CACHE_MIB"
@@ -116,11 +114,13 @@ write_status() {
   local stage="$2"
   local progress="$3"
   local message="$4"
-  local outputs_json="${5:-{}}"
+  local outputs_json="${5-}"
+  [ -n "$outputs_json" ] || outputs_json='{}'
   CURRENT_STAGE="$stage"
-  python3 - "$STATUS_FILE" "$state" "$stage" "$progress" "$message" "$outputs_json" <<'PY'
+  STATUS_OUTPUTS_JSON="$outputs_json" python3 - "$STATUS_FILE" "$state" "$stage" "$progress" "$message" <<'PY'
 import json, os, sys
-path, state, stage, progress_s, message, outputs_s = sys.argv[1:7]
+path, state, stage, progress_s, message = sys.argv[1:6]
+outputs_s = os.environ.get("STATUS_OUTPUTS_JSON", "{}")
 data = {"state": state, "stage": stage, "message": message}
 if progress_s != "":
     try:
@@ -252,25 +252,27 @@ write_cache_tool() {
 import hashlib
 import json
 import os
-import shutil
 import sys
 import time
 
-CHUNK = 8 * 1024 * 1024
+try:
+    CHUNK = max(1, min(64, int(os.environ.get("QWEN4_COPY_CHUNK_MIB", "8")))) * 1024 * 1024
+except ValueError:
+    CHUNK = 8 * 1024 * 1024
 
-def sha256_file(path, progress_path=None, rel="", done0=0, total=0):
-    h = hashlib.sha256()
-    done = 0
-    with open(path, "rb") as f:
-        while True:
-            b = f.read(CHUNK)
-            if not b:
-                break
-            h.update(b)
-            done += len(b)
-            if progress_path and done % (64 * 1024 * 1024) < CHUNK:
-                write_progress(progress_path, done0 + done, total, rel)
-    return h.hexdigest()
+
+def fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
 
 def write_progress(path, done, total, rel):
     if not path:
@@ -279,6 +281,59 @@ def write_progress(path, done, total, rel):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"done_bytes": done, "total_bytes": total, "current_rel": rel, "ts": time.time()}, f)
     os.replace(tmp, path)
+
+
+def sha256_file(path, progress_path=None, rel="", done0=0, total=0):
+    h = hashlib.sha256()
+    done = 0
+    buf = bytearray(CHUNK)
+    view = memoryview(buf)
+    with open(path, "rb") as f:
+        while True:
+            n = f.readinto(buf)
+            if not n:
+                break
+            h.update(view[:n])
+            done += n
+            if progress_path and done % (64 * 1024 * 1024) < CHUNK:
+                write_progress(progress_path, done0 + done, total, rel)
+    return h.hexdigest()
+
+
+def copy_verified_stream(src, dst, size, sha, progress_path, done_total, total, rel):
+    tmp = dst + ".tmp"
+    h = hashlib.sha256()
+    copied = 0
+    buf = bytearray(CHUNK)
+    view = memoryview(buf)
+    try:
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            while True:
+                n = fin.readinto(buf)
+                if not n:
+                    break
+                chunk = view[:n]
+                fout.write(chunk)
+                h.update(chunk)
+                copied += n
+                if copied % (64 * 1024 * 1024) < CHUNK:
+                    write_progress(progress_path, done_total + copied, total, rel)
+            fout.flush()
+            os.fsync(fout.fileno())
+        if copied != size:
+            raise SystemExit(f"size mismatch for {rel}: got {copied}, want {size}")
+        digest = h.hexdigest()
+        if sha and digest != sha:
+            raise SystemExit(f"sha256 mismatch for {rel}: got {digest}, want {sha}")
+        os.replace(tmp, dst)
+        fsync_dir(os.path.dirname(dst))
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
 
 def copy_jobs(jobs_path, src_root, dst_root, progress_path):
     with open(jobs_path, encoding="utf-8") as f:
@@ -290,40 +345,16 @@ def copy_jobs(jobs_path, src_root, dst_root, progress_path):
         src = os.path.join(src_root, rel)
         dst = os.path.join(dst_root, rel)
         if os.path.exists(dst) and os.path.getsize(dst) == size:
-            done_total += size
-            write_progress(progress_path, done_total, total, rel)
-            continue
+            if not sha or sha256_file(dst, progress_path, rel, done_total, total) == sha:
+                done_total += size
+                write_progress(progress_path, done_total, total, rel)
+                continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        tmp = dst + ".tmp"
-        h = hashlib.sha256()
-        copied = 0
-        with open(src, "rb") as fin, open(tmp, "wb") as fout:
-            while True:
-                b = fin.read(CHUNK)
-                if not b:
-                    break
-                fout.write(b)
-                h.update(b)
-                copied += len(b)
-                if copied % (64 * 1024 * 1024) < CHUNK:
-                    write_progress(progress_path, done_total + copied, total, rel)
-            fout.flush()
-            os.fsync(fout.fileno())
-        if copied != size:
-            try:
-                os.remove(tmp)
-            finally:
-                raise SystemExit(f"size mismatch for {rel}: got {copied}, want {size}")
-        digest = h.hexdigest()
-        if sha and digest != sha:
-            try:
-                os.remove(tmp)
-            finally:
-                raise SystemExit(f"sha256 mismatch for {rel}: got {digest}, want {sha}")
-        os.replace(tmp, dst)
+        copy_verified_stream(src, dst, size, sha, progress_path, done_total, total, rel)
         done_total += size
         write_progress(progress_path, done_total, total, rel)
     print(json.dumps({"ok": True, "bytes": total}, sort_keys=True))
+
 
 def download(repo, root, jobs_path):
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
@@ -348,6 +379,7 @@ def download(repo, root, jobs_path):
             raise SystemExit(f"downloaded sha256 mismatch for {rel}: {digest} != {sha}")
         print(f"verified: {rel} sha256={digest}", flush=True)
     print(json.dumps({"ok": True}, sort_keys=True))
+
 
 def manifest(root, jobs_path, out_path, extra_json):
     with open(jobs_path, encoding="utf-8") as f:
@@ -381,8 +413,43 @@ def manifest(root, jobs_path, out_path, extra_json):
     tmp = out_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=2, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, out_path)
+    fsync_dir(os.path.dirname(out_path))
     print(json.dumps({"ok": True, "manifest": out_path}, sort_keys=True))
+
+
+def atomic_copy(src, dst, mode_text=""):
+    mode = int(mode_text, 8) if mode_text else None
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".tmp"
+    buf = bytearray(CHUNK)
+    view = memoryview(buf)
+    try:
+        open_mode = mode if mode is not None else 0o600
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, open_mode)
+        with os.fdopen(fd, "wb") as fout, open(src, "rb") as fin:
+            while True:
+                n = fin.readinto(buf)
+                if not n:
+                    break
+                fout.write(view[:n])
+            fout.flush()
+            os.fsync(fout.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+        if mode is not None:
+            os.chmod(dst, mode)
+        fsync_dir(os.path.dirname(dst))
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
 
 if __name__ == "__main__":
     cmd = sys.argv[1]
@@ -392,9 +459,16 @@ if __name__ == "__main__":
         download(sys.argv[2], sys.argv[3], sys.argv[4])
     elif cmd == "manifest":
         manifest(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else "")
+    elif cmd == "atomic-copy":
+        atomic_copy(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "")
     else:
         raise SystemExit(f"unknown command: {cmd}")
 PY
+}
+
+atomic_copy_file() {
+  write_cache_tool
+  python3 "$RUN_DIR/cache_tool.py" atomic-copy "$1" "$2" "${3:-}"
 }
 
 write_jobs_json() {
@@ -421,14 +495,117 @@ prepare_jobs_json() {
     done < <(required_rels)
   } | write_jobs_json
 }
+
+valid_api_key() {
+  QWEN4_KEY_CANDIDATE="$1" python3 - <<'PY'
+import os, sys
+key = os.environ.get("QWEN4_KEY_CANDIDATE", "")
+ok = bool(key) and key[0] != "#" and all(33 <= ord(c) <= 126 for c in key)
+sys.exit(0 if ok else 1)
+PY
+}
+
+generate_api_key() {
+  python3 -c 'import secrets; print("sk-qwen4-" + secrets.token_hex(18))'
+}
+
+write_api_key_to_drive() {
+  [ -n "${CACHE_DIR:-}" ] || return 1
+  QWEN4_API_KEY_VALUE="$API_KEY" python3 - "$CACHE_DIR/.api_key" <<'PY'
+import os, sys
+path = sys.argv[1]
+key = os.environ.get("QWEN4_API_KEY_VALUE", "")
+if not key or key[0] == "#" or not all(33 <= ord(c) <= 126 for c in key):
+    raise SystemExit("invalid API key for Drive persistence")
+os.makedirs(os.path.dirname(path), exist_ok=True)
+tmp = path + ".tmp"
+try:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(key.encode("ascii"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+    try:
+        dfd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+}
+
+write_runtime_api_key_file() {
+  printf '%s' "$API_KEY" > "$RUN_DIR/api-key.tmp"
+  chmod 600 "$RUN_DIR/api-key.tmp" 2>/dev/null || true
+  mv -f "$RUN_DIR/api-key.tmp" "$RUN_DIR/api-key"
+}
+
+resolve_api_key() {
+  API_KEY=""
+  API_KEY_PERSISTED=0
+  if [ -n "$API_KEY_INPUT" ]; then
+    if ! valid_api_key "$API_KEY_INPUT"; then
+      fail "api_key must be one line of printable ASCII without whitespace, and must not start with '#'."
+    fi
+    API_KEY="$API_KEY_INPUT"
+    API_KEY_SOURCE="user-input"
+    if [ -n "$CACHE_DIR" ]; then
+      if write_api_key_to_drive; then
+        API_KEY_PERSISTED=1
+        echo "[check] API key saved atomically in the Drive cache for future runs."
+      else
+        echo "[check] warning: could not save the API key in the Drive cache; using the typed key for this run only."
+      fi
+    fi
+  else
+    local saved_key=""
+    if [ -n "$CACHE_DIR" ] && [ -f "$CACHE_DIR/.api_key" ]; then
+      saved_key=$(cat "$CACHE_DIR/.api_key" 2>/dev/null || true)
+      if [ -n "$saved_key" ] && valid_api_key "$saved_key"; then
+        API_KEY="$saved_key"
+        API_KEY_SOURCE="drive-saved"
+        API_KEY_PERSISTED=1
+        echo "[check] Reusing the API key saved in the Drive cache."
+      else
+        echo "[check] warning: ignoring invalid Drive cache .api_key; generating a replacement."
+      fi
+    fi
+    if [ -z "$API_KEY" ]; then
+      API_KEY=$(generate_api_key)
+      if [ -n "$CACHE_DIR" ] && write_api_key_to_drive; then
+        API_KEY_SOURCE="generated-and-saved"
+        API_KEY_PERSISTED=1
+        echo "[check] Generated an API key and saved it atomically in the Drive cache."
+      else
+        API_KEY_SOURCE="generated-ephemeral"
+        echo "[check] Generated an ephemeral API key for this run."
+      fi
+    fi
+  fi
+  write_runtime_api_key_file
+}
+
 copy_tree_verified() {
   local src_root="$1"
   local dst_root="$2"
   local label="$3"
-  prepare_jobs_json
+  local jobs_file="${4:-$RUN_DIR/jobs.json}"
+  if [ "$jobs_file" = "$RUN_DIR/jobs.json" ]; then
+    prepare_jobs_json
+  fi
   write_cache_tool
   rm -f "$RUN_DIR/copy-progress.json"
-  python3 "$RUN_DIR/cache_tool.py" copy "$RUN_DIR/jobs.json" "$src_root" "$dst_root" "$RUN_DIR/copy-progress.json" \
+  python3 "$RUN_DIR/cache_tool.py" copy "$jobs_file" "$src_root" "$dst_root" "$RUN_DIR/copy-progress.json" \
     >"$RUN_DIR/copy.log" 2>&1 &
   local pid=$!
   local t0=$(date +%s)
@@ -436,22 +613,44 @@ copy_tree_verified() {
     local elapsed=$(( $(date +%s) - t0 ))
     local line=""
     if [ -f "$RUN_DIR/copy-progress.json" ]; then
-      line=$(python3 - "$RUN_DIR/copy-progress.json" <<'PY' 2>/dev/null || true
+      line=$(python3 - "$RUN_DIR/copy-progress.json" "$elapsed" <<'PY' 2>/dev/null || true
 import json,sys
 with open(sys.argv[1]) as f: d=json.load(f)
-done=d.get('done_bytes',0); total=d.get('total_bytes',1)
-print(f"{done/1024/1024:.0f}/{total/1024/1024:.0f} MiB ({100.0*done/max(1,total):.1f}%)")
+done=int(d.get('done_bytes',0)); total=max(1,int(d.get('total_bytes',1)))
+elapsed=max(1,int(sys.argv[2]))
+rel=d.get('current_rel') or 'preparing'
+speed=done/1024/1024/elapsed
+print(f"{rel}: {done/1024/1024:.0f}/{total/1024/1024:.0f} MiB ({100.0*done/total:.1f}%, avg {speed:.1f} MiB/s)")
 PY
 )
     fi
-    write_status "running" "restore" "0.35" "Copying $label to local SSD: ${line:-starting}, ${elapsed}s"
+    write_status "running" "restore" "0.35" "Copying $label: ${line:-starting}, ${elapsed}s"
     sleep 8
   done
   if ! wait "$pid"; then
     cat "$RUN_DIR/copy.log" 2>/dev/null || true
-    fail "Verified copy of $label failed."
+    return 1
   fi
   cat "$RUN_DIR/copy.log" 2>/dev/null || true
+}
+
+copy_present_from_drive() {
+  local src_root="$1"
+  local dst_root="$2"
+  prepare_jobs_json
+  python3 - "$RUN_DIR/jobs.json" "$src_root" "$RUN_DIR/partial-jobs.json" <<'PY'
+import json, os, sys
+jobs=json.load(open(sys.argv[1]))
+root=sys.argv[2]
+avail=[]
+for job in jobs:
+    p=os.path.join(root, job['rel'])
+    if os.path.isfile(p) and os.path.getsize(p)==int(job['size']):
+        avail.append(job)
+with open(sys.argv[3], 'w', encoding='utf-8') as f:
+    json.dump(avail, f)
+print(len(avail))
+PY
 }
 
 download_fresh() {
@@ -463,14 +662,21 @@ download_fresh() {
     >"$RUN_DIR/download.log" 2>&1 &
   local pid=$!
   local t0=$(date +%s)
+  local total_mib
+  total_mib=$(python3 - "$RUN_DIR/jobs.json" <<'PY' 2>/dev/null || echo 45100
+import json,sys
+print(sum(int(j['size']) for j in json.load(open(sys.argv[1])))//1024//1024)
+PY
+)
   while kill -0 "$pid" 2>/dev/null; do
     local elapsed=$(( $(date +%s) - t0 ))
     local mib=0
     mib=$(du -sm "$LOCAL_ROOT" 2>/dev/null | awk '{print $1}' || echo 0)
     [ -n "$mib" ] || mib=0
-    local prog
-    prog=$(awk -v m="$mib" 'BEGIN{p=0.08+(m/45100.0)*0.72; if(p>0.80) p=0.80; printf "%.2f",p}')
-    write_status "running" "restore" "$prog" "Downloading model files steadily (single-stream, no hf_transfer): ${mib} MiB downloaded, ${elapsed}s"
+    local prog speed
+    prog=$(awk -v m="$mib" -v total="$total_mib" 'BEGIN{p=0.08+(m/total)*0.72; if(p>0.80) p=0.80; printf "%.2f",p}')
+    speed=$(awk -v m="$mib" -v e="$elapsed" 'BEGIN{printf "%.1f", m/(e+1)}')
+    write_status "running" "restore" "$prog" "Downloading model files steadily (single-stream, no hf_transfer): ${mib}/${total_mib} MiB, avg ${speed} MiB/s, ${elapsed}s"
     sleep 10
   done
   if ! wait "$pid"; then
@@ -485,14 +691,27 @@ write_drive_manifest() {
   prepare_jobs_json
   write_cache_tool
   python3 "$RUN_DIR/cache_tool.py" manifest "$cache_dir/models" "$RUN_DIR/jobs.json" "$cache_dir/manifest.json" \
-    >"$RUN_DIR/manifest.log" 2>&1 || echo "[restore] manifest generation failed; files are already verified" >&2
+    >"$RUN_DIR/manifest.log" 2>&1
 }
 
-install_packages() {
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq >"$RUN_DIR/apt.log" 2>&1 || true
+apt_update_once() {
+  if [ "${APT_UPDATED:-0}" != "1" ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq >"$RUN_DIR/apt.log" 2>&1 || true
+    APT_UPDATED=1
+  fi
+}
+
+install_runtime_packages() {
+  apt_update_once
+  apt-get install -y -qq zstd ca-certificates curl >>"$RUN_DIR/apt.log" 2>&1 \
+    || fail "Failed to install runtime packages (zstd, curl); see apt.log."
+}
+
+install_build_packages() {
+  apt_update_once
   apt-get install -y -qq zstd cmake ninja-build build-essential git ca-certificates curl >>"$RUN_DIR/apt.log" 2>&1 \
-    || fail "Failed to install build/runtime packages; see apt.log."
+    || fail "Failed to install build packages; see apt.log."
 }
 
 # ---------- Stage 1: checks ----------
@@ -510,11 +729,11 @@ GPU_MEM_MIB=$(echo "$GPU_LINE" | awk -F',' '{gsub(/[^0-9]/, "", $2); print $2}')
 if [ "${GPU_MEM_MIB:-0}" -lt 22000 ]; then
   fail "GPU $GPU_NAME has only ${GPU_MEM_MIB} MiB; L4 24 GB class memory is required."
 fi
-if ! [[ "$CONTEXT_SIZE" =~ ^[0-9]+$ ]] || [ "$CONTEXT_SIZE" -lt 8192 ]; then
-  fail "context_size must be an integer >= 8192."
+if ! [[ "$CONTEXT_SIZE" =~ ^[0-9]+$ ]] || [ "$CONTEXT_SIZE" -lt 8192 ] || [ "$CONTEXT_SIZE" -gt 1048576 ]; then
+  fail "context_size must be an integer between 8192 and 1048576."
 fi
-if ! [[ "$MOE_CACHE_MIB" =~ ^[0-9]+$ ]] || [ "$MOE_CACHE_MIB" -lt 0 ]; then
-  fail "moe_cache_mib must be a non-negative integer."
+if ! [[ "$MOE_CACHE_MIB" =~ ^[0-9]+$ ]] || [ "$MOE_CACHE_MIB" -gt 20000 ]; then
+  fail "moe_cache_mib must be an integer between 0 and 20000."
 fi
 if ! [[ "$N_CPU_MOE" =~ ^[0-9]+$ ]] || [ "$N_CPU_MOE" -gt 40 ]; then
   fail "n_cpu_moe must be an integer between 0 and 40."
@@ -528,25 +747,24 @@ case "$ENGRAM_QUANT" in
   *) fail "engram_quant must be Q8_0 or IQ4_NL." ;;
 esac
 
-if ! command -v zstd >/dev/null 2>&1; then
-  install_packages
-fi
-
 CACHE_DIR=""
-if [ -n "$DRIVE_DIR" ] && [ -d "$DRIVE_DIR" ]; then
+if [ -n "$DRIVE_DIR" ]; then
+  if [ ! -d "$DRIVE_DIR" ]; then
+    fail "Google Drive was connected for this run, but PLUGIN_DRIVE_DIR does not exist on the VM: $DRIVE_DIR"
+  fi
   CACHE_DIR="$DRIVE_DIR/$CACHE_SUBDIR"
+  DRIVE_CONNECTED=1
+  mkdir -p "$CACHE_DIR/models" || fail "Could not create the Drive cache folder: $CACHE_DIR"
   echo "[check] Google Drive cache location: $CACHE_DIR"
 else
-  echo "[check] Google Drive is not mounted; using VM-local cache only."
+  echo "[check] Google Drive is not connected for this run; using VM-local cache only."
 fi
-write_status "running" "check" "1.0" "GPU $GPU_NAME (${GPU_MEM_MIB} MiB) verified"
+resolve_api_key
+write_status "running" "check" "1.0" "GPU $GPU_NAME (${GPU_MEM_MIB} MiB) verified; API key source: $API_KEY_SOURCE"
 
 # ---------- Stage 2: model files ----------
 write_status "running" "restore" "0.05" "Checking local SSD and Google Drive model cache..."
 mkdir -p "$LOCAL_ROOT"
-if [ -n "$CACHE_DIR" ]; then
-  mkdir -p "$CACHE_DIR/models"
-fi
 
 if files_ready_in "$LOCAL_ROOT"; then
   CACHE_MODE="local-reuse"
@@ -555,19 +773,36 @@ if files_ready_in "$LOCAL_ROOT"; then
 elif [ -n "$CACHE_DIR" ] && files_ready_in "$CACHE_DIR/models"; then
   CACHE_MODE="google-drive-cache"
   echo "[restore] Complete Drive cache found; copying with SHA-256 verification..."
-  copy_tree_verified "$CACHE_DIR/models" "$LOCAL_ROOT" "Drive cache"
+  copy_tree_verified "$CACHE_DIR/models" "$LOCAL_ROOT" "Drive cache to local SSD" \
+    || fail "Verified copy of the Drive model cache failed."
   files_ready_in "$LOCAL_ROOT" || fail "Restored local model files are incomplete."
   write_status "running" "restore" "1.0" "Model cache restored from Google Drive"
 else
   CACHE_MODE="fresh-download"
-  write_status "running" "restore" "0.08" "Cache incomplete; downloading required GGUF files (the quant's bundled table shard is intentionally skipped)..."
+  if [ -n "$CACHE_DIR" ]; then
+    partial_count=$(copy_present_from_drive "$CACHE_DIR/models" "$LOCAL_ROOT" 2>/dev/null || echo 0)
+    if [[ "$partial_count" =~ ^[0-9]+$ ]] && [ "$partial_count" -gt 0 ]; then
+      echo "[restore] Drive cache is partial; copying $partial_count complete verified file(s), then downloading only the missing remainder."
+      if copy_tree_verified "$CACHE_DIR/models" "$LOCAL_ROOT" "partial Drive cache to local SSD" "$RUN_DIR/partial-jobs.json"; then
+        CACHE_MODE="partial-drive-cache+fresh-download"
+      else
+        echo "[restore] warning: partial Drive cache copy failed; continuing with a fresh download of missing files." >&2
+      fi
+    else
+      echo "[restore] No complete required files found in the Drive cache."
+    fi
+  fi
+  write_status "running" "restore" "0.08" "Downloading required missing GGUF files (complete local/Drive files are reused and hash-verified)..."
   download_fresh
   files_ready_in "$LOCAL_ROOT" || fail "Downloaded model files are incomplete."
   if [ -n "$CACHE_DIR" ]; then
     write_status "running" "restore" "0.86" "Saving verified model cache back to Google Drive..."
     echo "[restore] Saving verified model files back to Drive cache..."
-    copy_tree_verified "$LOCAL_ROOT" "$CACHE_DIR/models" "verified local files back to Drive"
-    write_drive_manifest "$CACHE_DIR"
+    if copy_tree_verified "$LOCAL_ROOT" "$CACHE_DIR/models" "verified local files to the Drive cache"; then
+      write_drive_manifest "$CACHE_DIR" || echo "[restore] warning: Drive manifest generation failed; the verified local model is still usable." >&2
+    else
+      echo "[restore] warning: saving the model cache to Drive failed; continuing with the verified local copy." >&2
+    fi
   fi
   write_status "running" "restore" "1.0" "Model files downloaded and verified"
 fi
@@ -597,19 +832,23 @@ verify_binary() {
 }
 
 if verify_binary; then
-  echo "[build] Reusing existing local llama-server."
+  BUILD_MODE="local-reuse"
+  echo "[build] Reusing existing local llama-server; no package installation or compile needed."
   write_status "running" "build" "1.0" "Reusing local sm_89 llama-server"
 elif [ -n "$ARCHIVE_PATH" ]; then
+  BUILD_MODE="google-drive-cache"
   echo "[build] Extracting cached llama-server from Drive..."
   write_status "running" "build" "0.35" "Extracting cached sm_89 llama-server from Drive..."
+  command -v zstd >/dev/null 2>&1 || install_runtime_packages
   extract_archive "$ARCHIVE_PATH" || fail "Failed to extract $ARCHIVE_NAME."
   verify_binary || fail "The cached llama-server does not see CUDA or is incomplete."
-  echo "[build] Cached llama-server ready."
+  echo "[build] Cached llama-server ready; compile skipped."
   write_status "running" "build" "1.0" "Cached sm_89 llama-server restored"
 else
+  BUILD_MODE="source-compile"
   echo "[build] No cached binary; compiling llama.cpp master for sm_89..."
   write_status "running" "build" "0.12" "Compiling llama.cpp master for L4 sm_89 (first run only)..."
-  install_packages
+  install_build_packages
   export PATH="/usr/local/cuda/bin:$PATH"
   command -v nvcc >/dev/null 2>&1 || fail "nvcc was not found; this Colab runtime does not expose the CUDA toolkit."
   rm -rf /content/llama.cpp-src /content/llama-server-l4-sm89 /content/llama-bin
@@ -669,8 +908,7 @@ PY
   mv "/content/$ARCHIVE_NAME.tmp" "/content/$ARCHIVE_NAME"
   if [ -n "$CACHE_DIR" ]; then
     write_status "running" "build" "0.86" "Saving compiled sm_89 llama-server to Google Drive cache..."
-    cp "/content/$ARCHIVE_NAME" "$CACHE_DIR/$ARCHIVE_NAME.tmp"
-    mv "$CACHE_DIR/$ARCHIVE_NAME.tmp" "$CACHE_DIR/$ARCHIVE_NAME"
+    atomic_copy_file "/content/$ARCHIVE_NAME" "$CACHE_DIR/$ARCHIVE_NAME" ""       || echo "[build] warning: could not save the compiled binary archive to Drive; continuing with the local build." >&2
   fi
   extract_archive "/content/$ARCHIVE_NAME"
   verify_binary || fail "The newly compiled llama-server does not see CUDA."
@@ -729,6 +967,7 @@ start_once() {
     --top-k 20
     --min-p 0.0
     --fit off
+    --slots
     --api-key-file "$RUN_DIR/api-key"
   )
   if [ "$mode" = "cmoe" ]; then
@@ -791,7 +1030,9 @@ if [ "$MOE_MODE" = "auto" ]; then
     PROFILES=("cmoe:0:13000" "cmoe:0:12000" "cmoe:0:10500" "cmoe:0:9000")
   fi
 elif [ "$MOE_MODE" = "ncmoe" ]; then
-  PROFILES=("ncmoe:${N_CPU_MOE}:${MOE_CACHE_MIB}" "ncmoe:${N_CPU_MOE}:0" "ncmoe:$((N_CPU_MOE + 1)):0" "cmoe:0:13000")
+  next_ncmoe=$((N_CPU_MOE + 1))
+  [ "$next_ncmoe" -gt 40 ] && next_ncmoe=40
+  PROFILES=("ncmoe:${N_CPU_MOE}:${MOE_CACHE_MIB}" "ncmoe:${N_CPU_MOE}:0" "ncmoe:${next_ncmoe}:0" "cmoe:0:13000")
 else
   ATTEMPTS=("$MOE_CACHE_MIB")
   if [ "$MOE_CACHE_MIB" -ge 12000 ]; then
@@ -834,10 +1075,11 @@ if [ "$START_OK" != "1" ]; then
   fail "llama-server did not become healthy at any profile tried: ${PROFILES[*]}."
 fi
 
-MODEL_ID=$(python3 - "$API_PORT" "$API_KEY" <<'PY' 2>/dev/null || echo "$ALIAS"
+MODEL_ID=$(python3 - "$API_PORT" "$RUN_DIR/api-key" <<'PY' 2>/dev/null || echo "$ALIAS"
 import json,sys,urllib.request
 try:
-    with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/v1/models",headers={"Authorization":"Bearer "+sys.argv[2]}),timeout=5) as r:
+    key=open(sys.argv[2], encoding="ascii").read()
+    with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/v1/models",headers={"Authorization":"Bearer "+key}),timeout=5) as r:
         data=json.load(r)
     print((data.get("data") or [{}])[0].get("id") or "")
 except Exception:
@@ -850,9 +1092,10 @@ write_status "running" "backend" "1.0" "llama-server healthy (${FINAL_MOE_MODE},
 
 # ---------- Stage 5: warm-up and ready ----------
 write_status "running" "warmup" "0.25" "Sending a real Chinese + coding warm-up request with reasoning_effort=low..."
-if ! python3 - "$API_PORT" "$RUN_DIR/warmup.json" "$API_KEY" <<'PY' >"$RUN_DIR/warmup.log" 2>&1
+if ! python3 - "$API_PORT" "$RUN_DIR/warmup.json" "$RUN_DIR/api-key" <<'PY' >"$RUN_DIR/warmup.log" 2>&1
 import json, sys, urllib.request
-port, out_path, api_key = sys.argv[1:4]
+port, out_path, key_path = sys.argv[1:4]
+api_key = open(key_path, encoding="ascii").read()
 payload = {
     "model": "Qwen4-35B-A3B",
     "messages": [{"role": "user", "content": "请用中文简明解释什么是 KV cache，然后写一个 Python 函数 quicksum(n)，返回 1 到 n 的和。"}],
@@ -894,73 +1137,114 @@ try:
 except Exception: print(0)
 PY
 )
-NCTX=$(python3 - "$API_PORT" "$API_KEY" <<'PY' 2>/dev/null || echo "$CONTEXT_SIZE"
+NCTX_SLOT=$(python3 - "$API_PORT" "$RUN_DIR/api-key" <<'PY' 2>/dev/null || echo ""
 import json,sys,urllib.request
 try:
- with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/props",headers={"Authorization":"Bearer "+sys.argv[2]}),timeout=5) as r: d=json.load(r)
+ key=open(sys.argv[2], encoding="ascii").read()
+ with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/props",headers={"Authorization":"Bearer "+key}),timeout=5) as r: d=json.load(r)
  print((d.get('default_generation_settings') or {}).get('n_ctx') or "")
 except Exception: print("")
 PY
 )
-[ -n "$NCTX" ] || NCTX="$CONTEXT_SIZE"
+if ! [[ "$NCTX_SLOT" =~ ^[0-9]+$ ]] || [ "$NCTX_SLOT" -le 0 ]; then
+  NCTX_SLOT=$((CONTEXT_SIZE / PARALLEL))
+fi
 write_status "running" "warmup" "1.0" "Warm-up passed (${TPS} tok/s); starting Cloudflare public HTTPS tunnel..."
 
 # ---------- Stage 6: Cloudflare public HTTPS tunnel ----------
 write_status "running" "tunnel" "0.2" "Preparing cloudflared for public HTTPS API..."
 CLOUDFLARED_BIN="/tmp/cloudflared"
-if command -v cloudflared >/dev/null 2>&1; then
-  CLOUDFLARED_BIN=$(command -v cloudflared)
-elif [ -n "${DRIVE_DIR:-}" ] && [ -x "$DRIVE_DIR/$CACHE_SUBDIR/cloudflared" ]; then
-  cp "$DRIVE_DIR/$CACHE_SUBDIR/cloudflared" "$CLOUDFLARED_BIN"
-  chmod +x "$CLOUDFLARED_BIN"
-elif [ ! -x "$CLOUDFLARED_BIN" ]; then
-  curl -fsSL --retry 3 --retry-delay 2 \
-    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
-    -o "$CLOUDFLARED_BIN" || fail "Failed to download cloudflared."
-  chmod +x "$CLOUDFLARED_BIN"
+CLOUDFLARED_CACHE=""
+if [ -n "$CACHE_DIR" ]; then
+  CLOUDFLARED_CACHE="$CACHE_DIR/cloudflared"
 fi
 
-write_status "running" "tunnel" "0.5" "Opening Cloudflare quick tunnel to local llama-server..."
-rm -f "$TUNNEL_LOG"
-"$CLOUDFLARED_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:$API_PORT" >"$TUNNEL_LOG" 2>&1 &
-TUNNEL_PID=$!
+cloudflared_ok() {
+  [ -x "$1" ] && "$1" --version >/dev/null 2>&1
+}
 
-PUBLIC_URL=""
-for _ in $(seq 1 60); do
-  if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-    tail -n 30 "$TUNNEL_LOG" 2>/dev/null || true
-    fail "cloudflared exited before producing a public URL."
+if command -v cloudflared >/dev/null 2>&1 && cloudflared_ok "$(command -v cloudflared)"; then
+  CLOUDFLARED_BIN=$(command -v cloudflared)
+  CLOUDFLARED_SOURCE="system"
+elif [ -n "$CLOUDFLARED_CACHE" ] && [ -s "$CLOUDFLARED_CACHE" ]; then
+  if atomic_copy_file "$CLOUDFLARED_CACHE" "$CLOUDFLARED_BIN" "755" && cloudflared_ok "$CLOUDFLARED_BIN"; then
+    CLOUDFLARED_SOURCE="drive-cache"
+  else
+    echo "[tunnel] warning: cached cloudflared is invalid; downloading a fresh copy."
   fi
-  PUBLIC_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | head -n1 || true)
-  if [ -n "$PUBLIC_URL" ]; then
-    break
-  fi
-  sleep 1
-done
-[ -n "$PUBLIC_URL" ] || { tail -n 30 "$TUNNEL_LOG" 2>/dev/null || true; fail "Timed out waiting for Cloudflare tunnel URL."; }
+fi
 
-write_status "running" "tunnel" "0.85" "Verifying public HTTPS API auth (401 without key, 200 with Bearer key)..."
-if ! python3 - "$PUBLIC_URL" "$API_KEY" <<'PY' >"$RUN_DIR/tunnel-verify.log" 2>&1
+if [ "$CLOUDFLARED_SOURCE" = "unknown" ]; then
+  download_ok=0
+  for attempt in 1 2 3; do
+    if curl -fsSL --connect-timeout 15 --max-time 120 --retry 2 --retry-delay 2 \
+      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+      -o "$CLOUDFLARED_BIN.tmp"; then
+      download_ok=1
+      break
+    fi
+    echo "[tunnel] cloudflared download attempt $attempt failed; retrying."
+    sleep $((attempt * 3))
+  done
+  [ "$download_ok" = "1" ] || fail "Failed to download cloudflared after 3 attempts."
+  chmod 755 "$CLOUDFLARED_BIN.tmp"
+  mv -f "$CLOUDFLARED_BIN.tmp" "$CLOUDFLARED_BIN"
+  cloudflared_ok "$CLOUDFLARED_BIN" || fail "Downloaded cloudflared does not run."
+  CLOUDFLARED_SOURCE="downloaded-ephemeral"
+  if [ -n "$CLOUDFLARED_CACHE" ]; then
+    if atomic_copy_file "$CLOUDFLARED_BIN" "$CLOUDFLARED_CACHE" "755"; then
+      CLOUDFLARED_SOURCE="downloaded-and-cached"
+      echo "[tunnel] cloudflared saved in the Drive cache for future runs."
+    else
+      echo "[tunnel] warning: could not save cloudflared to the Drive cache." >&2
+    fi
+  fi
+fi
+
+start_tunnel_process() {
+  if [ -n "${TUNNEL_PID:-}" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+    kill "$TUNNEL_PID" 2>/dev/null || true
+    wait "$TUNNEL_PID" 2>/dev/null || true
+  fi
+  rm -f "$TUNNEL_LOG"
+  "$CLOUDFLARED_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:$API_PORT" >"$TUNNEL_LOG" 2>&1 &
+  TUNNEL_PID=$!
+}
+
+tunnel_url_from_log() {
+  grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | head -n1 || true
+}
+
+verify_public_tunnel() {
+  python3 - "$1" "$RUN_DIR/api-key" <<'PY' >"$RUN_DIR/tunnel-verify.log" 2>&1
 import json, sys, time, urllib.error, urllib.request
-base, key = sys.argv[1:3]
+base, key_path = sys.argv[1:3]
+key = open(key_path, encoding="ascii").read()
 ok = False
-last_err = ""
+last_err = "not attempted"
 for _ in range(15):
+    unauthorized_ok = False
     try:
         try:
             urllib.request.urlopen(f"{base}/v1/models", timeout=10)
             last_err = "expected 401 without key, got 200"
         except urllib.error.HTTPError as e:
-            if e.code != 401:
+            if e.code == 401:
+                unauthorized_ok = True
+            else:
                 last_err = f"expected 401 without key, got {e.code}"
-                time.sleep(2)
-                continue
+        except Exception as exc:
+            last_err = f"unauthenticated probe failed: {exc}"
+        if not unauthorized_ok:
+            time.sleep(2)
+            continue
         req = urllib.request.Request(f"{base}/v1/models", headers={"Authorization": "Bearer " + key})
         with urllib.request.urlopen(req, timeout=15) as r:
             body = json.load(r)
             if r.status == 200 and body.get("data"):
                 ok = True
                 break
+            last_err = f"authenticated probe returned HTTP {r.status} without a model list"
     except Exception as exc:
         last_err = str(exc)
     time.sleep(2)
@@ -968,30 +1252,70 @@ if not ok:
     raise SystemExit(f"Public tunnel verification failed: {last_err}")
 print("PUBLIC_TUNNEL_OK", base)
 PY
-then
-  cat "$RUN_DIR/tunnel-verify.log" 2>/dev/null || true
-  fail "Public Cloudflare tunnel verification failed; see tunnel-verify.log."
-fi
+}
 
-PUBLIC_API_BASE="${PUBLIC_URL}/v1"
-OUTPUTS_JSON=$(python3 - "$PUBLIC_API_BASE" "$PUBLIC_URL" "$MODEL_ID" "$API_KEY" "$API_KEY_GENERATED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" <<'PY'
+open_verified_tunnel() {
+  local attempt url
+  for attempt in 1 2 3; do
+    write_status "running" "tunnel" "0.5" "Opening Cloudflare quick tunnel (attempt $attempt/3)..."
+    start_tunnel_process
+    url=""
+    for _ in $(seq 1 45); do
+      if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+        break
+      fi
+      url=$(tunnel_url_from_log)
+      [ -n "$url" ] && break
+      sleep 1
+    done
+    if [ -n "$url" ]; then
+      write_status "running" "tunnel" "0.85" "Verifying public HTTPS API auth (401 without key, 200 with Bearer key)..."
+      if verify_public_tunnel "$url"; then
+        PUBLIC_URL="$url"
+        PUBLIC_API_BASE="${url}/v1"
+        return 0
+      fi
+      cat "$RUN_DIR/tunnel-verify.log" 2>/dev/null || true
+    else
+      tail -n 20 "$TUNNEL_LOG" 2>/dev/null || true
+    fi
+    if [ -n "${TUNNEL_PID:-}" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+      kill "$TUNNEL_PID" 2>/dev/null || true
+      wait "$TUNNEL_PID" 2>/dev/null || true
+    fi
+    TUNNEL_PID=""
+    sleep $((attempt * 4))
+  done
+  return 1
+}
+
+build_outputs_json() {
+  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" <<'PY'
 import json,sys
-pub_api,pub_url,model,api_key,api_key_generated,gpu,total,used,mem,cache,quant,nctx,parallel,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps=sys.argv[1:]
-nctx_i = int(float(nctx))
-par_i = int(parallel)
+(pub_api,pub_url,model,key_path,key_source,key_persisted,gpu,total,used,mem,cache,drive_connected,build_mode,cloudflared_source,
+ quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps)=sys.argv[1:]
+key=open(key_path, encoding="ascii").read()
+show_key = key_source != "user-input"
+nctx_i=int(float(nctx_total)); par_i=int(parallel); slot_i=int(float(nctx_slot))
 print(json.dumps({
  "public_api_base": pub_api,
  "public_web_ui": pub_url,
  "model_id": model,
- "api_key": api_key if api_key_generated == "1" else "supplied-by-user",
- "api_key_generated": api_key_generated == "1",
+ "api_key": key if show_key else "supplied-by-user",
+ "api_key_source": key_source,
+ "api_key_generated": key_source.startswith("generated-"),
+ "api_key_persisted_to_drive": key_persisted == "1",
  "gpu": f"{gpu} ({used}/{total} MiB)",
  "host_memory_used": mem,
+ "drive_cache_connected": drive_connected == "1",
  "cache_source": cache,
+ "binary_source": build_mode,
+ "compile_skipped": build_mode != "source-compile",
+ "cloudflared_source": cloudflared_source,
  "quant": quant,
  "n_ctx_total": nctx_i,
  "parallel": par_i,
- "per_slot_ctx": nctx_i // max(1, par_i),
+ "per_slot_ctx": slot_i,
  "moe_mode": moe_mode,
  "n_cpu_moe": int(n_cpu_moe),
  "moe_cache_mib": int(moe),
@@ -1001,16 +1325,84 @@ print(json.dumps({
  "warmup_predicted_per_second": float(tps or 0)
 }, ensure_ascii=False))
 PY
-)
-write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($QUANT) ready: ${PUBLIC_API_BASE} (${TPS} tok/s, ctx ${NCTX}, np=${PARALLEL})" "$OUTPUTS_JSON"
+}
+
+publish_ready_status() {
+  local note="${1:-ready}"
+  GPU_USED=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9' || echo "$GPU_USED")
+  OUTPUTS_JSON=$(build_outputs_json "$PUBLIC_API_BASE" "$PUBLIC_URL")
+  write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($QUANT) ${note}: ${PUBLIC_API_BASE} (${TPS} tok/s, per-slot ctx ${NCTX_SLOT}, np=${PARALLEL})" "$OUTPUTS_JSON"
+}
+
+open_verified_tunnel || fail "Could not establish a verified Cloudflare tunnel after 3 attempts; llama-server itself is healthy locally."
+publish_ready_status "ready"
 echo "[ready] Public OpenAI API Base: $PUBLIC_API_BASE"
 echo "[ready] Public Web Chat UI:     $PUBLIC_URL"
 echo "[ready] Model ID:               $MODEL_ID"
-if [ "$API_KEY_GENERATED" = "1" ]; then
-  echo "[ready] Generated API Key:      $API_KEY"
+echo "[ready] Cache:                  model=$CACHE_MODE binary=$BUILD_MODE cloudflared=$CLOUDFLARED_SOURCE"
+echo "[ready] Context:                total=$CONTEXT_SIZE parallel=$PARALLEL per-slot=$NCTX_SLOT"
+echo "[ready] API key source:         $API_KEY_SOURCE (persisted to Drive: $API_KEY_PERSISTED)"
+if [ "$API_KEY_SOURCE" != "user-input" ]; then
+  echo "[ready] API Key:                $API_KEY"
 else
   echo "[ready] API Key:                (using user-supplied secret)"
 fi
+
+slots_busy() {
+  python3 - "$API_PORT" "$RUN_DIR/api-key" <<'PY' >/dev/null 2>&1
+import json,sys,urllib.request
+try:
+    key=open(sys.argv[2], encoding="ascii").read()
+    req=urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/slots",headers={"Authorization":"Bearer "+key})
+    with urllib.request.urlopen(req,timeout=5) as r:
+        slots=json.load(r)
+    sys.exit(0 if isinstance(slots,list) and any(isinstance(s,dict) and s.get("is_processing") for s in slots) else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+restart_tunnel_if_needed() {
+  if [ -n "${TUNNEL_PID:-}" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+    return 0
+  fi
+  local now=$(date +%s)
+  [ "$now" -lt "$TUNNEL_RETRY_AFTER" ] && return 0
+  if [ "$TUNNEL_RECONNECTING" = "0" ]; then
+    TUNNEL_RECONNECTING=1
+    echo "[tunnel] cloudflared exited; llama-server stays loaded while the tunnel reconnects."
+    local reconnect_outputs="${OUTPUTS_JSON-}"
+    [ -n "$reconnect_outputs" ] || reconnect_outputs='{}'
+    write_status "ready" "tunnel" "1.0" "llama-server is healthy; Cloudflare tunnel reconnecting" "$reconnect_outputs"
+  fi
+  start_tunnel_process
+  local url=""
+  for _ in $(seq 1 25); do
+    kill -0 "$TUNNEL_PID" 2>/dev/null || break
+    url=$(tunnel_url_from_log)
+    [ -n "$url" ] && break
+    sleep 1
+  done
+  if [ -n "$url" ] && verify_public_tunnel "$url"; then
+    PUBLIC_URL="$url"
+    PUBLIC_API_BASE="${url}/v1"
+    TUNNEL_BACKOFF=15
+    TUNNEL_RETRY_AFTER=0
+    TUNNEL_RECONNECTING=0
+    echo "[tunnel] Cloudflare tunnel recovered: $PUBLIC_API_BASE"
+    publish_ready_status "tunnel recovered"
+    return 0
+  fi
+  if [ -n "${TUNNEL_PID:-}" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+    kill "$TUNNEL_PID" 2>/dev/null || true
+    wait "$TUNNEL_PID" 2>/dev/null || true
+  fi
+  TUNNEL_PID=""
+  TUNNEL_RETRY_AFTER=$((now + TUNNEL_BACKOFF))
+  [ "$TUNNEL_BACKOFF" -lt 120 ] && TUNNEL_BACKOFF=$((TUNNEL_BACKOFF * 2))
+  echo "[tunnel] reconnect attempt failed; next retry in $((TUNNEL_RETRY_AFTER - now))s."
+  return 1
+}
 
 stop_heartbeat_loop
 touch_heartbeat
@@ -1020,11 +1412,8 @@ while true; do
     tail -n 30 "$SERVER_LOG" 2>/dev/null || true
     fail "llama-server exited unexpectedly."
   fi
-  if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-    tail -n 30 "$TUNNEL_LOG" 2>/dev/null || true
-    fail "cloudflared tunnel exited unexpectedly."
-  fi
-  if curl -fsS -m 5 -H "Authorization: Bearer $API_KEY" "http://127.0.0.1:$API_PORT/slots" 2>/dev/null | grep -q '"is_processing"[[:space:]]*:[[:space:]]*true'; then
+  restart_tunnel_if_needed
+  if slots_busy; then
     touch_heartbeat
   fi
 done

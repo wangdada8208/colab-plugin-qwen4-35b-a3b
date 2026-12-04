@@ -13,7 +13,7 @@ This public repository contains two ways to run `unsloth/Qwen4-35B-A3B-GGUF` on 
 - **Engram table:** `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file` (20.27 GiB; optional `IQ4_NL` in the plugin)
 - **Vision projector:** `mmproj-BF16.gguf` (0.84 GiB; off by default for maximum text throughput, or enable via `enable_vision` at ~49.3 tok/s)
 - **Context & KV cache:** `-c 262144 -ctk q8_0 -ctv q8_0 -fa on`; micro-batch size fixed at `-ub 256` to avoid [ggml-org/llama.cpp#28377](https://github.com/ggml-org/llama.cpp/issues/28377)
-- **MoE residency (Route-B key insight):** `-ncmoe 3 --moe-cache-mib 512 --moe-cache-cpu-share 0.0` keeps 37 of 40 MoE layers statically in L4 VRAM with zero PCIe cache-miss traffic and adds a 512 MiB hot GPU cache for the 3 CPU-resident layers (when `enable_vision` is on, auto mode uses `-ncmoe 5`; when `quant = "UD-Q4_K_XL"`, auto mode uses `-cmoe --moe-cache-mib 13000 --spec-type draft-mtp`)
+- **MoE residency (Route-B key insight):** `-ncmoe 3 --moe-cache-mib 512 --moe-cache-cpu-share 0.0` keeps 37 of 40 MoE layers statically in L4 VRAM with zero PCIe cache-miss traffic and adds a 512 MiB hot GPU cache for the 3 CPU-resident layers (when `enable_vision` is on, auto mode uses `-ncmoe 5`; when `quant = "UD-Q4_K_XL"`, auto mode uses `-cmoe --moe-cache-mib 13000` (MTP remains controlled by `enable_mtp`))
 - **Engram offload:** `--ple ... --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`
 - **Official Qwen4 thinking sampling defaults:** `--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0`
 
@@ -53,7 +53,7 @@ Open the notebook above, then:
 1. **Cell 1 — free CPU runtime:** mount Drive, check free space, download and SHA-256-verify the selected `QUANT` (`UD-IQ4_XS` default or `UD-Q4_K_XL`), `engram-Q8_0`, and `mmproj-BF16` into `MyDrive/Qwen4-35B-A3B-Cache/`, and merge into `manifest.json`. Designed for a zero-compute-unit CPU runtime.
 2. **Cell 2 — short L4 runtime:** compile `llama-server` for `sm_89` once and cache `llama-server-l4-sm89.tar.zst` in Drive; later runs extract it in seconds.
 3. **Cell 3 — L4 validation:** restore the cache to fast local SSD, launch Qwen4 with the 256K context and Route-B optimal profile, run health/model/chat checks, and print VRAM, RAM and tokens/s.
-4. **Cell 4 — access:** show Colab's native port-forwarded web chat link and optionally start a temporary Cloudflare tunnel protected by the random Bearer API key generated at runtime.
+4. **Cell 4 — access:** show Colab's native port-forwarded web chat link and optionally start a temporary Cloudflare tunnel protected by the Bearer API key; with Drive connected, the first run saves one fixed key in the cache folder and later runs reuse it.
 
 Each cell is idempotent. Do not keep an L4 runtime running after validation; disconnect and delete it.
 
@@ -65,13 +65,13 @@ In Colab Playground v0.6.0 choose **Plugins → Install a plugin**, paste:
 https://github.com/wangdada8208/colab-plugin-qwen4-35b-a3b
 ```
 
-The manifest is `api = 1`, declares `needs = ["hf_token", "drive"]`, requests `accelerator = "L4"`, and `min_vram_mib = 22000`. Turn on **Connect Google Drive** in the run form to restore `/content/drive/MyDrive/Qwen4-35B-A3B-Cache` (model files + precompiled `sm_89` binary) in ~1–2 minutes; if Drive is left off, the worker falls back to stable single-stream downloads and a first-time source build.
+The manifest is `api = 1`, declares `needs = ["hf_token", "drive"]`, requests `accelerator = "L4"`, and `min_vram_mib = 22000`. Turn on **Connect Google Drive** in the run form to restore `/content/drive/MyDrive/Qwen4-35B-A3B-Cache` in ~1–2 minutes. v0.4.0 also reuses a Drive-cached `cloudflared`, tops up partial model caches instead of redownloading complete files, installs the compiler toolchain only when a source build is really needed, and keeps one reusable Bearer key in the cache folder's mode-0600 `.api_key`. If Drive is left off, the worker falls back to stable single-stream downloads, an ephemeral key, and a first-time source build.
 
 ## Privacy and security
 
 - This repository must not contain email addresses, access tokens, Tailscale IP addresses, private machine paths or workspace identifiers.
 - No token or private address is hard-coded. Hugging Face authentication is optional and supplied only through Colab Playground's `hf_token` capability.
-- The notebook and plugin generate a random API key at runtime and pass it through a mode-0600 file instead of the process command line; the key is not stored in this repository.
+- The notebook and plugin pass the API key through a mode-0600 file instead of the server command line. When Drive is connected, one fixed key is stored at `.api_key` inside the cache folder; without Drive they generate an ephemeral runtime key. No key is stored in this repository.
 - Cloudflare temporary tunnels are optional. Native Colab port forwarding is the default.
 
 ## License

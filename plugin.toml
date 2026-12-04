@@ -1,6 +1,6 @@
 api = 1
 id = "qwen4-35b-a3b"
-version = "0.3.2"
+version = "0.4.0"
 needs = ["hf_token", "drive"]
 
 [name]
@@ -25,8 +25,8 @@ default = "Qwen4-35B-A3B-Cache"
 en = "Google Drive cache folder"
 zh-CN = "Google 云端硬盘缓存文件夹"
 [inputs.help]
-en = "Folder under MyDrive containing the model files, Engram table, mmproj and llama-server-l4-sm89.tar.zst. Turn on Connect Google Drive below to restore directly in ~1 min (skips HF download and compile)."
-zh-CN = "MyDrive 下存放模型、Engram 表、mmproj 与 llama-server-l4-sm89.tar.zst 的文件夹。请打开下方的「连接 Google 云端硬盘」开关，即可直接复用缓存（约 1~2 分钟启动，跳过下载与编译）。"
+en = "Folder under MyDrive containing the model files, Engram table, mmproj, llama-server-l4-sm89.tar.zst, cloudflared and the reusable .api_key. Turn on Connect Google Drive below to restore directly in ~1 min (skips HF download and compile)."
+zh-CN = "MyDrive 下存放模型、Engram 表、mmproj、llama-server-l4-sm89.tar.zst、cloudflared 与可复用 .api_key 的文件夹。请打开下方的「连接 Google 云端硬盘」开关，即可直接复用缓存（约 1~2 分钟启动，跳过下载与编译）。"
 
 [[inputs]]
 id = "quant"
@@ -147,8 +147,8 @@ required = false
 en = "API key (optional)"
 zh-CN = "API 密钥（可选）"
 [inputs.help]
-en = "Bearer key for the public OpenAI-compatible API (single-line ASCII, no spaces, e.g. sk-qwen4-...). Leave empty to generate a new random sk-qwen4-... key on every start."
-zh-CN = "公网 OpenAI 兼容 API 的 Bearer 密钥（单行 ASCII 字符、勿含空格或换行，建议 sk-qwen4-... 格式）。留空则每次启动重新生成随机密钥；填写固定值即可跨重启保持不变。"
+en = "Bearer key for the public OpenAI-compatible API (one line of printable ASCII, no whitespace, e.g. sk-qwen4-...). When Google Drive is connected, type it once or leave it empty once: the key is saved in the Drive cache folder, and later starts can leave this field empty and reuse the same key. Without Drive, an empty field generates a temporary key for that run only."
+zh-CN = "公网 OpenAI 兼容 API 的 Bearer 密钥（单行可打印 ASCII，勿含空格或换行，建议 sk-qwen4-...）。连接 Google 云端硬盘后，只需填写一次（或先留空自动生成一次）；密钥会原子保存到云盘缓存目录，之后每次启动留空都会自动复用同一把密钥。未连接云盘时，留空只会生成当次临时密钥。"
 
 [run]
 script = "worker.sh"
