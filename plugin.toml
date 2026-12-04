@@ -1,6 +1,6 @@
 api = 1
 id = "qwen4-35b-a3b"
-version = "0.1.0"
+version = "0.2.0"
 needs = ["hf_token"]
 
 [name]
@@ -8,8 +8,8 @@ en = "Qwen4-35B-A3B 256K (L4 + Drive cache)"
 zh-CN = "Qwen4-35B-A3B 256K（L4 + 云盘缓存）"
 
 [description]
-en = "Run unsloth/Qwen4-35B-A3B-GGUF on a Colab L4 with a 256K context, Q8 KV cache, CPU-offloaded MoE experts, Engram table offload, optional MTP speculative decoding and optional vision. Reuses a Google Drive cache when one is already mounted; otherwise downloads steadily and builds llama.cpp once."
-zh-CN = "在 Colab L4 上运行 unsloth/Qwen4-35B-A3B-GGUF：256K 上下文、Q8 KV、MoE 专家主机内存卸载、Engram 查表层卸载、可选 MTP 投机解码与可选视觉。若运行时已挂载 Google 云端硬盘则自动复用缓存；否则稳定下载并编译一次 llama.cpp。"
+en = "Run unsloth/Qwen4-35B-A3B-GGUF on a Colab L4 with a 256K context, Q8 KV cache, partial-layer GPU MoE residency (-ncmoe) or dynamic -cmoe GPU cache, Engram table offload, optional vision and optional MTP. Defaults to the Route-B validated UD-IQ4_XS setup (51.2 tok/s generation, 1153 tok/s prefill)."
+zh-CN = "在 Colab L4 上运行 unsloth/Qwen4-35B-A3B-GGUF：256K 上下文、Q8 KV、分层驻留（-ncmoe）或动态 MoE 显存缓存（-cmoe）、Engram 查表层卸载、可选视觉与可选 MTP。默认采用路线 B 实测最快的 UD-IQ4_XS 配置（生成 51.2 tok/s、预填充 1153 tok/s）。"
 
 [provision]
 accelerator = "L4"
@@ -29,6 +29,18 @@ en = "Folder under MyDrive containing the model files, Engram table, mmproj and 
 zh-CN = "MyDrive 下存放模型、Engram 表、mmproj 与 llama-server-l4-sm89.tar.zst 的文件夹。本插件不主动申请云端硬盘权限；请先用配套笔记本建缓存，或在已挂载云盘的运行时中部署。"
 
 [[inputs]]
+id = "quant"
+type = "select"
+options = ["UD-IQ4_XS", "UD-Q4_K_XL"]
+default = "UD-IQ4_XS"
+[inputs.label]
+en = "Model quantisation"
+zh-CN = "主模型量化精度"
+[inputs.help]
+en = "UD-IQ4_XS (19.11 GiB) fits 37/40 layers in L4 VRAM and reaches 51.2 tok/s; UD-Q4_K_XL (23.02 GiB) is higher precision at ~25.5 tok/s."
+zh-CN = "UD-IQ4_XS（19.11 GiB）可将 37/40 层驻留 L4 显存并达到 51.2 tok/s；UD-Q4_K_XL（23.02 GiB）为更高精度档（约 25.5 tok/s）。"
+
+[[inputs]]
 id = "context_size"
 type = "number"
 default = 262144
@@ -42,17 +54,42 @@ en = "Default is the validated Plan-2 target: 262144 tokens (256K)."
 zh-CN = "默认是方案二目标：262144 tokens（256K）。"
 
 [[inputs]]
+id = "moe_mode"
+type = "select"
+options = ["auto", "ncmoe", "cmoe"]
+default = "auto"
+[inputs.label]
+en = "MoE offload strategy"
+zh-CN = "MoE 卸载策略"
+[inputs.help]
+en = "auto picks the fastest L4-validated profile for your quant/vision/MTP toggles (-ncmoe 3 + 512 MiB cache for UD-IQ4_XS text; -ncmoe 5 for vision; -cmoe 13000 for UD-Q4_K_XL). Choose ncmoe or cmoe to override manually."
+zh-CN = "auto 按所选量化/视觉/MTP 开关自动匹配实测最优方案（UD-IQ4_XS 纯文本用 -ncmoe 3 + 512 MiB 缓存；开视觉用 -ncmoe 5；UD-Q4_K_XL 用 -cmoe 13000）。可选 ncmoe 或 cmoe 手动指定。"
+
+[[inputs]]
+id = "n_cpu_moe"
+type = "number"
+default = 3
+min = 0
+max = 40
+[inputs.label]
+en = "CPU MoE layer count (-ncmoe, manual mode)"
+zh-CN = "CPU MoE 层数（-ncmoe，手动模式）"
+[inputs.help]
+en = "Used when moe_mode=ncmoe. Keeps the first N layers' MoE experts on CPU and pins all remaining layers statically in L4 VRAM."
+zh-CN = "当 moe_mode=ncmoe 时生效：仅将前 N 层 MoE 专家留在 CPU，其余层全量静态驻留 L4 显存。"
+
+[[inputs]]
 id = "moe_cache_mib"
 type = "number"
-default = 13000
+default = 512
 min = 0
 max = 20000
 [inputs.label]
 en = "MoE expert GPU cache (MiB)"
-zh-CN = "MoE 专家显存缓存（MiB）"
+zh-CN = "MoE 专家显存热缓存（MiB）"
 [inputs.help]
-en = "VRAM cache for CPU-offloaded MoE experts. The default was validated on a real Colab L4 with 256K context, Q8 KV, MTP and vision enabled."
-zh-CN = "主机内存中 MoE 专家在显存里的热缓存。默认值已在真机 Colab L4 上按 256K 上下文、Q8 KV、MTP 与视觉同开实测验证。"
+en = "In auto mode, Route-B defaults to 512 MiB on top of -ncmoe 3 for UD-IQ4_XS text (or 13000 MiB for UD-Q4_K_XL -cmoe). In manual ncmoe/cmoe mode, this exact value is used."
+zh-CN = "auto 模式下为 UD-IQ4_XS 纯文本（-ncmoe 3）额外分配 512 MiB 专家热缓存（UD-Q4_K_XL -cmoe 模式用 13000 MiB）。手动 ncmoe/cmoe 模式按此值执行。"
 
 [[inputs]]
 id = "engram_quant"
@@ -67,28 +104,28 @@ en = "Q8_0 is higher quality and uses about 20.3 GiB of host memory or lazy mmap
 zh-CN = "Q8_0 质量更高，约 20.3 GiB（可 lazy mmap 按需读取）；IQ4_NL 更小，约 10.7 GiB。"
 
 [[inputs]]
-id = "enable_mtp"
-type = "bool"
-required = false
-default = true
-[inputs.label]
-en = "Enable MTP speculative decoding"
-zh-CN = "启用 MTP 投机解码"
-[inputs.help]
-en = "Uses the MTP head built into the GGUF with --spec-type draft-mtp."
-zh-CN = "使用 GGUF 内置 MTP 头，以 --spec-type draft-mtp 加速解码。"
-
-[[inputs]]
 id = "enable_vision"
 type = "bool"
 required = false
-default = true
+default = false
 [inputs.label]
 en = "Enable vision encoder"
 zh-CN = "启用视觉编码器"
 [inputs.help]
-en = "Loads mmproj-BF16.gguf for image inputs. Turn off to save a little VRAM."
-zh-CN = "加载 mmproj-BF16.gguf 以支持图片输入；关闭可略省显存。"
+en = "Loads mmproj-BF16.gguf for image inputs. Off by default for peak 51.2 tok/s text speed; when enabled with UD-IQ4_XS, auto mode runs -ncmoe 5 at 49.3 tok/s."
+zh-CN = "加载 mmproj-BF16.gguf 以支持图片输入。默认关闭以获得 51.2 tok/s 最快纯文本速度；开启后在 UD-IQ4_XS 下自动使用 -ncmoe 5（实测 49.3 tok/s）。"
+
+[[inputs]]
+id = "enable_mtp"
+type = "bool"
+required = false
+default = false
+[inputs.label]
+en = "Enable MTP speculative decoding"
+zh-CN = "启用 MTP 投机解码"
+[inputs.help]
+en = "Uses --spec-type draft-mtp. On L4 with UD-IQ4_XS, non-MTP -ncmoe 3 outperforms MTP because MTP consumes ~1 GiB VRAM and forces more layers onto CPU; enable for UD-Q4_K_XL -cmoe."
+zh-CN = "启用 --spec-type draft-mtp。在 L4 的 UD-IQ4_XS 上，不开 MTP 的 -ncmoe 3 因省出约 1 GiB 显存而比开 MTP 更快；UD-Q4_K_XL -cmoe 模式建议开启。"
 
 [[inputs]]
 id = "api_key"

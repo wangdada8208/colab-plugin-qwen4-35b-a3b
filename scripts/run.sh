@@ -24,10 +24,13 @@ case "$CACHE_SUBDIR" in
 esac
 
 CONTEXT_SIZE="${PLUGIN_INPUT_CONTEXT_SIZE:-262144}"
-MOE_CACHE_MIB="${PLUGIN_INPUT_MOE_CACHE_MIB:-13000}"
+QUANT="${PLUGIN_INPUT_QUANT:-UD-IQ4_XS}"
+MOE_MODE="${PLUGIN_INPUT_MOE_MODE:-auto}"
+N_CPU_MOE="${PLUGIN_INPUT_N_CPU_MOE:-3}"
+MOE_CACHE_MIB="${PLUGIN_INPUT_MOE_CACHE_MIB:-512}"
 ENGRAM_QUANT="${PLUGIN_INPUT_ENGRAM_QUANT:-Q8_0}"
-ENABLE_MTP_IN="${PLUGIN_INPUT_ENABLE_MTP:-1}"
-ENABLE_VISION_IN="${PLUGIN_INPUT_ENABLE_VISION:-1}"
+ENABLE_MTP_IN="${PLUGIN_INPUT_ENABLE_MTP:-0}"
+ENABLE_VISION_IN="${PLUGIN_INPUT_ENABLE_VISION:-0}"
 API_PORT="${PLUGIN_INPUT_API_PORT:-8000}"
 
 bool_enabled() {
@@ -40,16 +43,29 @@ if bool_enabled "$ENABLE_MTP_IN"; then ENABLE_MTP=1; else ENABLE_MTP=0; fi
 if bool_enabled "$ENABLE_VISION_IN"; then ENABLE_VISION=1; else ENABLE_VISION=0; fi
 
 MODEL_REPO="unsloth/Qwen4-35B-A3B-GGUF"
-MODEL_REL="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+case "$QUANT" in
+  UD-IQ4_XS)
+    MODEL_REL="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+    MODEL_SIZE=20516282464
+    MODEL_SHA256="513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"
+    ;;
+  UD-Q4_K_XL)
+    MODEL_REL="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    MODEL_SIZE=24719106144
+    MODEL_SHA256="c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+    ;;
+  *)
+    echo "quant must be UD-IQ4_XS or UD-Q4_K_XL (got: $QUANT)"
+    exit 2
+    ;;
+esac
 ENGRAM_REL="engram/Qwen4-35B-A3B-engram-${ENGRAM_QUANT}.gguf_file"
 MMPROJ_REL="mmproj-BF16.gguf"
 ALIAS="Qwen4-35B-A3B"
 
-MODEL_SIZE=24719106144
 ENGRAM_Q8_SIZE=21760487616
 ENGRAM_IQ4_SIZE=11520258240
 MMPROJ_SIZE=902822144
-MODEL_SHA256="c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
 ENGRAM_Q8_SHA256="0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec"
 ENGRAM_IQ4_SHA256="da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b"
 MMPROJ_SHA256="db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
@@ -78,6 +94,8 @@ CACHE_MODE="unknown"
 GPU_NAME="unknown"
 GPU_MEM_MIB="0"
 STOPPING=0
+FINAL_MOE_MODE="$MOE_MODE"
+FINAL_N_CPU_MOE="$N_CPU_MOE"
 FINAL_MOE_CACHE_MIB="$MOE_CACHE_MIB"
 
 write_status() {
@@ -318,6 +336,14 @@ def manifest(root, jobs_path, out_path, extra_json):
     with open(jobs_path, encoding="utf-8") as f:
         jobs = json.load(f)
     files = {}
+    if os.path.exists(out_path):
+        try:
+            with open(out_path, encoding="utf-8") as f:
+                old = json.load(f)
+            if isinstance(old.get("files"), dict):
+                files.update(old["files"])
+        except Exception:
+            pass
     for job in jobs:
         rel = job["rel"]
         p = os.path.join(root, rel)
@@ -476,6 +502,13 @@ fi
 if ! [[ "$MOE_CACHE_MIB" =~ ^[0-9]+$ ]] || [ "$MOE_CACHE_MIB" -lt 0 ]; then
   fail "moe_cache_mib must be a non-negative integer."
 fi
+if ! [[ "$N_CPU_MOE" =~ ^[0-9]+$ ]] || [ "$N_CPU_MOE" -gt 40 ]; then
+  fail "n_cpu_moe must be an integer between 0 and 40."
+fi
+case "$MOE_MODE" in
+  auto|ncmoe|cmoe) ;;
+  *) fail "moe_mode must be auto, ncmoe, or cmoe." ;;
+esac
 case "$ENGRAM_QUANT" in
   Q8_0|IQ4_NL) ;;
   *) fail "engram_quant must be Q8_0 or IQ4_NL." ;;
@@ -657,7 +690,9 @@ kill_server_if_any() {
 }
 
 start_once() {
-  local cache_mib="$1"
+  local mode="$1"
+  local n_cpu="$2"
+  local cache_mib="$3"
   local args=(
     -m "$LOCAL_ROOT/$MODEL_REL"
     --ple "$LOCAL_ROOT/$ENGRAM_REL"
@@ -671,9 +706,6 @@ start_once() {
     -ctv q8_0
     -fa on
     -ub 256
-    -cmoe
-    --moe-cache-mib "$cache_mib"
-    --moe-cache-cpu-share 0.0
     --load-mode mmap
     --lazy-mode on
     -ot per_layer_token_embd=CPU
@@ -685,6 +717,14 @@ start_once() {
     --fit off
     --api-key-file "$RUN_DIR/api-key"
   )
+  if [ "$mode" = "cmoe" ]; then
+    args+=(-cmoe --moe-cache-mib "$cache_mib" --moe-cache-cpu-share 0.0)
+  else
+    args+=(-ncmoe "$n_cpu")
+    if [ "$cache_mib" -gt 0 ]; then
+      args+=(--moe-cache-mib "$cache_mib" --moe-cache-cpu-share 0.0)
+    fi
+  fi
   if [ "$ENABLE_MTP" = "1" ]; then
     args+=(--spec-type draft-mtp)
   fi
@@ -693,14 +733,14 @@ start_once() {
   fi
   printf '%q ' "${args[@]}" > "$RUN_DIR/server.args"
   echo "" >> "$RUN_DIR/server.args"
-  echo "[backend] Starting llama-server with --moe-cache-mib $cache_mib"
+  echo "[backend] Starting llama-server ($QUANT, mode=$mode, ncmoe=$n_cpu, --moe-cache-mib $cache_mib, mtp=$ENABLE_MTP, vision=$ENABLE_VISION)"
   env "LD_LIBRARY_PATH=$LLAMA_BIN_DIR/lib:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}" \
     "$LLAMA_SERVER" "${args[@]}" >"$SERVER_LOG" 2>&1 </dev/null &
   SERVER_PID=$!
 }
 
 wait_for_server() {
-  local cache_mib="$1"
+  local label="$1"
   local t0=$(date +%s)
   while true; do
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -715,39 +755,60 @@ wait_for_server() {
     fi
     local prog
     prog=$(awk -v e="$elapsed" 'BEGIN{p=0.05+(e/720.0)*0.82; if(p>0.87) p=0.87; printf "%.2f",p}')
-    write_status "running" "backend" "$prog" "Loading Qwen4 with 256K context and MoE cache ${cache_mib} MiB (${elapsed}s)..."
+    write_status "running" "backend" "$prog" "Loading Qwen4 ($QUANT, 256K, $label, ${elapsed}s)..."
     sleep 10
   done
 }
 
-write_status "running" "backend" "0.03" "Preparing Plan-2 llama-server launch..."
-ATTEMPTS=("$MOE_CACHE_MIB")
-if [ "$MOE_CACHE_MIB" -ge 12000 ]; then
-  ATTEMPTS+=(13000 12000 10500 9000)
-elif [ "$MOE_CACHE_MIB" -gt 6000 ]; then
-  ATTEMPTS+=(8000 6000)
+write_status "running" "backend" "0.03" "Preparing Route-B llama-server launch..."
+PROFILES=()
+if [ "$MOE_MODE" = "auto" ]; then
+  if [ "$QUANT" = "UD-IQ4_XS" ]; then
+    if [ "$ENABLE_MTP" = "0" ] && [ "$ENABLE_VISION" = "0" ]; then
+      PROFILES=("ncmoe:3:512" "ncmoe:3:0" "ncmoe:4:0" "cmoe:0:14000" "cmoe:0:13000")
+    elif [ "$ENABLE_MTP" = "0" ] && [ "$ENABLE_VISION" = "1" ]; then
+      PROFILES=("ncmoe:5:0" "ncmoe:6:0" "cmoe:0:13500" "cmoe:0:13000")
+    elif [ "$ENABLE_MTP" = "1" ] && [ "$ENABLE_VISION" = "0" ]; then
+      PROFILES=("ncmoe:6:0" "cmoe:0:14000" "cmoe:0:13000")
+    else
+      PROFILES=("cmoe:0:13500" "cmoe:0:13000" "cmoe:0:12000")
+    fi
+  else
+    PROFILES=("cmoe:0:13000" "cmoe:0:12000" "cmoe:0:10500" "cmoe:0:9000")
+  fi
+elif [ "$MOE_MODE" = "ncmoe" ]; then
+  PROFILES=("ncmoe:${N_CPU_MOE}:${MOE_CACHE_MIB}" "ncmoe:${N_CPU_MOE}:0" "ncmoe:$((N_CPU_MOE + 1)):0" "cmoe:0:13000")
+else
+  ATTEMPTS=("$MOE_CACHE_MIB")
+  if [ "$MOE_CACHE_MIB" -ge 12000 ]; then
+    ATTEMPTS+=(13000 12000 10500 9000)
+  elif [ "$MOE_CACHE_MIB" -gt 6000 ]; then
+    ATTEMPTS+=(8000 6000)
+  fi
+  for v in "${ATTEMPTS[@]}"; do
+    p="cmoe:0:$v"
+    seen=0
+    for u in "${PROFILES[@]:-}"; do [ "$u" = "$p" ] && seen=1; done
+    [ "$seen" = "0" ] && PROFILES+=("$p")
+  done
 fi
-# Remove duplicates while preserving order.
-UNIQUE_ATTEMPTS=()
-for v in "${ATTEMPTS[@]}"; do
-  seen=0
-  for u in "${UNIQUE_ATTEMPTS[@]:-}"; do [ "$u" = "$v" ] && seen=1; done
-  [ "$seen" = "0" ] && UNIQUE_ATTEMPTS+=("$v")
-done
 
 START_OK=0
-for v in "${UNIQUE_ATTEMPTS[@]}"; do
+for prof in "${PROFILES[@]}"; do
+  IFS=':' read -r p_mode p_ncmoe p_cache <<<"$prof"
   kill_server_if_any
   : > "$SERVER_LOG"
-  start_once "$v"
-  wait_for_server "$v"
+  start_once "$p_mode" "$p_ncmoe" "$p_cache"
+  wait_for_server "${p_mode}:${p_ncmoe}:${p_cache}"
   rc=$?
   if [ "$rc" = "0" ]; then
-    FINAL_MOE_CACHE_MIB="$v"
+    FINAL_MOE_MODE="$p_mode"
+    FINAL_N_CPU_MOE="$p_ncmoe"
+    FINAL_MOE_CACHE_MIB="$p_cache"
     START_OK=1
     break
   fi
-  echo "[backend] start attempt with --moe-cache-mib $v did not become healthy (rc=$rc)"
+  echo "[backend] start attempt ($prof) did not become healthy (rc=$rc)"
   tail -n 30 "$SERVER_LOG" 2>/dev/null || true
   if grep -q 'invalid argument\|unknown argument\|error: invalid argument' "$SERVER_LOG" 2>/dev/null; then
     fail "llama-server rejected a launch argument; see server.log."
@@ -756,7 +817,7 @@ for v in "${UNIQUE_ATTEMPTS[@]}"; do
   sleep 5
 done
 if [ "$START_OK" != "1" ]; then
-  fail "llama-server did not become healthy at any MoE cache setting tried: ${UNIQUE_ATTEMPTS[*]}."
+  fail "llama-server did not become healthy at any profile tried: ${PROFILES[*]}."
 fi
 
 MODEL_ID=$(python3 - "$API_PORT" "$API_KEY" <<'PY' 2>/dev/null || echo "$ALIAS"
@@ -770,8 +831,8 @@ except Exception:
 PY
 )
 [ -n "$MODEL_ID" ] || MODEL_ID="$ALIAS"
-echo "[backend] Healthy; model id: $MODEL_ID; MoE cache: $FINAL_MOE_CACHE_MIB MiB"
-write_status "running" "backend" "1.0" "llama-server healthy with MoE cache ${FINAL_MOE_CACHE_MIB} MiB"
+echo "[backend] Healthy; model id: $MODEL_ID; profile=${FINAL_MOE_MODE} ncmoe=${FINAL_N_CPU_MOE} cache=${FINAL_MOE_CACHE_MIB} MiB"
+write_status "running" "backend" "1.0" "llama-server healthy (${FINAL_MOE_MODE}, ncmoe=${FINAL_N_CPU_MOE}, cache=${FINAL_MOE_CACHE_MIB} MiB)"
 
 # ---------- Stage 5: warm-up and ready ----------
 write_status "running" "warmup" "0.25" "Sending a real Chinese + coding warm-up request with reasoning_effort=low..."
@@ -829,15 +890,18 @@ PY
 )
 [ -n "$NCTX" ] || NCTX="$CONTEXT_SIZE"
 
-OUTPUTS_JSON=$(python3 - "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$MODEL_ID" "$NCTX" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$API_PORT" "$API_KEY" "$API_KEY_GENERATED" <<'PY'
+OUTPUTS_JSON=$(python3 - "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$MODEL_ID" "$QUANT" "$NCTX" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$API_PORT" "$API_KEY" "$API_KEY_GENERATED" <<'PY'
 import json,sys
-gpu,total,used,mem,cache,model,nctx,moe,engram,mtp,vision,tps,port,api_key,api_key_generated=sys.argv[1:15]
+gpu,total,used,mem,cache,model,quant,nctx,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,port,api_key,api_key_generated=sys.argv[1:]
 print(json.dumps({
  "gpu": f"{gpu} ({used}/{total} MiB)",
  "host_memory_used": mem,
  "cache_source": cache,
  "model_id": model,
+ "quant": quant,
  "n_ctx": int(float(nctx)),
+ "moe_mode": moe_mode,
+ "n_cpu_moe": int(n_cpu_moe),
  "moe_cache_mib": int(moe),
  "engram_quant": engram,
  "mtp_enabled": mtp == "1",
@@ -850,7 +914,7 @@ print(json.dumps({
 }, ensure_ascii=False))
 PY
 )
-write_status "ready" "warmup" "1.0" "Qwen4-35B-A3B ready: context ${NCTX}, MoE cache ${FINAL_MOE_CACHE_MIB} MiB, ${TPS} tok/s warm-up" "$OUTPUTS_JSON"
+write_status "ready" "warmup" "1.0" "Qwen4-35B-A3B ($QUANT) ready: context ${NCTX}, ${FINAL_MOE_MODE} (ncmoe=${FINAL_N_CPU_MOE}, cache=${FINAL_MOE_CACHE_MIB} MiB), ${TPS} tok/s warm-up" "$OUTPUTS_JSON"
 echo "[ready] Qwen4 server ready on port $API_PORT"
 
 stop_heartbeat_loop
