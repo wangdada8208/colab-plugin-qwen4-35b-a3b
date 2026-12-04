@@ -77,6 +77,7 @@ The manifest is `api = 1`, declares `needs = ["hf_token", "drive"]`, requests `a
 - **`model_source = "drive"`:** prefer the Drive cache and copy it to local SSD with two parallel workers. If the Drive cache is partial, complete files are copied first and only missing files are downloaded; in this mode newly downloaded files are saved back to Drive for future runs.
 - **Progress:** restore status reports downloaded MiB / total MiB, percentage, live MiB/s, and elapsed seconds every five seconds during direct download.
 - **Bootstrap compatibility:** `worker.sh` accepts any `scripts/run.sh` version in the `0.4.*` compatibility line, so later `0.4.x` patches do not break already installed bootstrappers.
+- **Tunnel self-check safety:** the quick tunnel uses HTTP/2, waits for Cloudflare's `Registered tunnel connection` log line before the first public DNS probe, verifies local API authentication first, and exposes `tunnel_self_verified`. If the Colab VM's public self-check is inconclusive but cloudflared is alive and registered, the worker still publishes `ready` instead of killing the healthy `llama-server`.
 
 These changes are designed to reduce the cold-start bottleneck caused by single-stream Drive FUSE copies, mandatory 40 GB local SHA-256 hashing, and avoidable source compilation. The heavy binary/key assets still use Drive; only the large model payload uses the faster direct path by default.
 

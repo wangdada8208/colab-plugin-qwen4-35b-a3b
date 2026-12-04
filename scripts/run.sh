@@ -111,6 +111,7 @@ STOPPING=0
 TUNNEL_BACKOFF=15
 TUNNEL_RETRY_AFTER=0
 TUNNEL_RECONNECTING=0
+TUNNEL_SELF_VERIFIED=0
 FINAL_MOE_MODE="$MOE_MODE"
 FINAL_N_CPU_MOE="$N_CPU_MOE"
 FINAL_MOE_CACHE_MIB="$MOE_CACHE_MIB"
@@ -1647,7 +1648,7 @@ start_tunnel_process() {
     wait "$TUNNEL_PID" 2>/dev/null || true
   fi
   rm -f "$TUNNEL_LOG"
-  "$CLOUDFLARED_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:$API_PORT" >"$TUNNEL_LOG" 2>&1 &
+  "$CLOUDFLARED_BIN" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$API_PORT" >"$TUNNEL_LOG" 2>&1 &
   TUNNEL_PID=$!
 }
 
@@ -1655,49 +1656,158 @@ tunnel_url_from_log() {
   grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | head -n1 || true
 }
 
+tunnel_registration_seen() {
+  grep -q 'Registered tunnel connection' "$TUNNEL_LOG" 2>/dev/null
+}
+
+wait_for_tunnel_registration() {
+  local timeout_s="${1:-45}"
+  local elapsed=0
+  while [ "$elapsed" -lt "$timeout_s" ]; do
+    if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+      return 1
+    fi
+    if tunnel_registration_seen; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  return 1
+}
+
+verify_local_api_auth() {
+  python3 - "$API_PORT" "$RUN_DIR/api-key" <<'PY' >"$RUN_DIR/local-api-verify.log" 2>&1
+import json, sys, time, urllib.error, urllib.request
+port, key_path = sys.argv[1:3]
+key = open(key_path, encoding="ascii").read()
+base = f"http://127.0.0.1:{port}"
+ua = "curl/8.5.0"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+last_err = "not attempted"
+for _ in range(10):
+    try:
+        unauth_req = urllib.request.Request(f"{base}/v1/models", headers={"User-Agent": ua})
+        try:
+            with opener.open(unauth_req, timeout=5) as r:
+                last_err = f"local unauthenticated probe expected 401, got {r.status}"
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                auth_req = urllib.request.Request(
+                    f"{base}/v1/models",
+                    headers={"Authorization": "Bearer " + key, "User-Agent": ua},
+                )
+                with opener.open(auth_req, timeout=8) as r:
+                    body = json.load(r)
+                    if r.status == 200 and body.get("data"):
+                        print("LOCAL_API_AUTH_OK", base)
+                        raise SystemExit(0)
+                    last_err = f"local authenticated probe returned HTTP {r.status} without a model list"
+            else:
+                last_err = f"local unauthenticated probe expected 401, got {e.code}"
+    except SystemExit:
+        raise
+    except Exception as exc:
+        last_err = str(exc)
+    time.sleep(1)
+raise SystemExit(f"Local API authentication verification failed: {last_err}")
+PY
+}
+
 verify_public_tunnel() {
   python3 - "$1" "$RUN_DIR/api-key" <<'PY' >"$RUN_DIR/tunnel-verify.log" 2>&1
-import json, sys, time, urllib.error, urllib.request
+import json, os, sys, time, urllib.error, urllib.request
 base, key_path = sys.argv[1:3]
 key = open(key_path, encoding="ascii").read()
+ua = "curl/8.5.0"
 ok = False
 last_err = "not attempted"
-for _ in range(15):
+
+proxy_env_present = any(
+    os.environ.get(name)
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+)
+openers = [("direct", urllib.request.build_opener(urllib.request.ProxyHandler({})))]
+if proxy_env_present:
+    openers.append(("proxy-env", urllib.request.build_opener()))
+
+def describe_error(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code in (404, 530) or 520 <= exc.code <= 599:
+            return f"retryable edge/proxy HTTP {exc.code}"
+        return f"HTTP {exc.code}"
+    text = str(exc).lower()
+    if "nxdomain" in text or "name or service not known" in text or "temporary failure in name resolution" in text or "failed to resolve" in text:
+        return "retryable DNS/NXDOMAIN resolution failure"
+    return str(exc)
+
+for attempt in range(1, 26):
+    opener_name, opener = openers[(attempt - 1) % len(openers)]
     unauthorized_ok = False
     try:
+        unauth_req = urllib.request.Request(f"{base}/v1/models", headers={"User-Agent": ua})
         try:
-            urllib.request.urlopen(f"{base}/v1/models", timeout=10)
-            last_err = "expected 401 without key, got 200"
+            with opener.open(unauth_req, timeout=10) as r:
+                last_err = f"{opener_name}: expected 401 without key, got {r.status}"
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 unauthorized_ok = True
             else:
-                last_err = f"expected 401 without key, got {e.code}"
+                last_err = f"{opener_name}: unauthenticated probe: {describe_error(e)}"
         except Exception as exc:
-            last_err = f"unauthenticated probe failed: {exc}"
+            last_err = f"{opener_name}: unauthenticated probe: {describe_error(exc)}"
         if not unauthorized_ok:
             time.sleep(2)
             continue
-        req = urllib.request.Request(f"{base}/v1/models", headers={"Authorization": "Bearer " + key})
-        with urllib.request.urlopen(req, timeout=15) as r:
+        auth_req = urllib.request.Request(
+            f"{base}/v1/models",
+            headers={"Authorization": "Bearer " + key, "User-Agent": ua},
+        )
+        with opener.open(auth_req, timeout=15) as r:
             body = json.load(r)
             if r.status == 200 and body.get("data"):
                 ok = True
                 break
-            last_err = f"authenticated probe returned HTTP {r.status} without a model list"
+            last_err = f"{opener_name}: authenticated probe returned HTTP {r.status} without a model list"
     except Exception as exc:
-        last_err = str(exc)
+        last_err = f"{opener_name}: authenticated probe: {describe_error(exc)}"
     time.sleep(2)
 if not ok:
-    raise SystemExit(f"Public tunnel verification failed: {last_err}")
+    raise SystemExit(f"Public tunnel verification failed after 25 retries: {last_err}")
 print("PUBLIC_TUNNEL_OK", base)
 PY
 }
 
+assess_tunnel_candidate() {
+  local url="$1"
+  if ! wait_for_tunnel_registration 45; then
+    echo "[tunnel] warning: cloudflared did not confirm 'Registered tunnel connection' within 45s for $url."
+    return 1
+  fi
+  sleep 5
+  if verify_public_tunnel "$url"; then
+    TUNNEL_SELF_VERIFIED=1
+    return 0
+  fi
+  cat "$RUN_DIR/tunnel-verify.log" 2>/dev/null || true
+  if kill -0 "$TUNNEL_PID" 2>/dev/null && tunnel_registration_seen; then
+    TUNNEL_SELF_VERIFIED=0
+    echo "[tunnel] WARNING: the Colab VM could not self-verify the public tunnel within the retry window, but cloudflared is alive, a trycloudflare URL exists, and the tunnel connection is registered; publishing ready instead of killing the healthy llama-server."
+    write_status "running" "tunnel" "0.95" "cloudflared is registered; public self-check is inconclusive, publishing API without killing llama-server"
+    return 0
+  fi
+  echo "[tunnel] warning: cloudflared exited or lost registration while public verification was running."
+  return 1
+}
+
 open_verified_tunnel() {
+  if ! verify_local_api_auth; then
+    cat "$RUN_DIR/local-api-verify.log" 2>/dev/null || true
+    fail "Local API authentication check failed before opening the public tunnel."
+  fi
   local attempt url
   for attempt in 1 2 3; do
-    write_status "running" "tunnel" "0.5" "Opening Cloudflare quick tunnel (attempt $attempt/3)..."
+    write_status "running" "tunnel" "0.5" "Opening Cloudflare quick tunnel with HTTP/2 (attempt $attempt/3)..."
     start_tunnel_process
     url=""
     for _ in $(seq 1 45); do
@@ -1709,13 +1819,12 @@ open_verified_tunnel() {
       sleep 1
     done
     if [ -n "$url" ]; then
-      write_status "running" "tunnel" "0.85" "Verifying public HTTPS API auth (401 without key, 200 with Bearer key)..."
-      if verify_public_tunnel "$url"; then
+      write_status "running" "tunnel" "0.78" "Waiting for Cloudflare edge registration before the first public DNS probe..."
+      if assess_tunnel_candidate "$url"; then
         PUBLIC_URL="$url"
         PUBLIC_API_BASE="${url}/v1"
         return 0
       fi
-      cat "$RUN_DIR/tunnel-verify.log" 2>/dev/null || true
     else
       tail -n 20 "$TUNNEL_LOG" 2>/dev/null || true
     fi
@@ -1730,10 +1839,10 @@ open_verified_tunnel() {
 }
 
 build_outputs_json() {
-  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$MODEL_SOURCE" "$VERIFY_SHA256" <<'PY'
+  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$MODEL_SOURCE" "$VERIFY_SHA256" "$TUNNEL_SELF_VERIFIED" <<'PY'
 import json,sys
 (pub_api,pub_url,model,key_path,key_source,key_persisted,gpu,total,used,mem,cache,drive_connected,build_mode,cloudflared_source,
- quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,model_source,verify_sha256)=sys.argv[1:]
+ quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,model_source,verify_sha256,tunnel_self_verified)=sys.argv[1:]
 key=open(key_path, encoding="ascii").read()
 show_key = key_source != "user-input"
 nctx_i=int(float(nctx_total)); par_i=int(parallel); slot_i=int(float(nctx_slot))
@@ -1754,6 +1863,7 @@ print(json.dumps({
  "binary_source": build_mode,
  "compile_skipped": build_mode != "source-compile",
  "cloudflared_source": cloudflared_source,
+ "tunnel_self_verified": tunnel_self_verified == "1",
  "quant": quant,
  "n_ctx_total": nctx_i,
  "parallel": par_i,
@@ -1776,8 +1886,12 @@ publish_ready_status() {
   write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($QUANT) ${note}: ${PUBLIC_API_BASE} (${TPS} tok/s, per-slot ctx ${NCTX_SLOT}, np=${PARALLEL})" "$OUTPUTS_JSON"
 }
 
-open_verified_tunnel || fail "Could not establish a verified Cloudflare tunnel after 3 attempts; llama-server itself is healthy locally."
-publish_ready_status "ready"
+open_verified_tunnel || fail "Could not establish a Cloudflare tunnel after 3 attempts; llama-server itself is healthy locally."
+if [ "$TUNNEL_SELF_VERIFIED" = "1" ]; then
+  publish_ready_status "ready"
+else
+  publish_ready_status "ready (public tunnel self-check inconclusive)"
+fi
 echo "[ready] Public OpenAI API Base: $PUBLIC_API_BASE"
 echo "[ready] Public Web Chat UI:     $PUBLIC_URL"
 echo "[ready] Model ID:               $MODEL_ID"
@@ -1825,14 +1939,18 @@ restart_tunnel_if_needed() {
     [ -n "$url" ] && break
     sleep 1
   done
-  if [ -n "$url" ] && verify_public_tunnel "$url"; then
+  if [ -n "$url" ] && assess_tunnel_candidate "$url"; then
     PUBLIC_URL="$url"
     PUBLIC_API_BASE="${url}/v1"
     TUNNEL_BACKOFF=15
     TUNNEL_RETRY_AFTER=0
     TUNNEL_RECONNECTING=0
     echo "[tunnel] Cloudflare tunnel recovered: $PUBLIC_API_BASE"
-    publish_ready_status "tunnel recovered"
+    if [ "$TUNNEL_SELF_VERIFIED" = "1" ]; then
+      publish_ready_status "tunnel recovered"
+    else
+      publish_ready_status "tunnel recovered (public self-check inconclusive)"
+    fi
     return 0
   fi
   if [ -n "${TUNNEL_PID:-}" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
