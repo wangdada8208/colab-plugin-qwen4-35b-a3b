@@ -1,6 +1,6 @@
 api = 1
 id = "qwen4-35b-a3b"
-version = "0.2.0"
+version = "0.3.0"
 needs = ["hf_token"]
 
 [name]
@@ -135,21 +135,8 @@ required = false
 en = "API key (optional)"
 zh-CN = "API 密钥（可选）"
 [inputs.help]
-en = "Bearer key for the OpenAI-compatible API. Leave empty to generate a random runtime key."
-zh-CN = "OpenAI 兼容 API 的 Bearer 密钥；留空则每次运行自动生成随机密钥。"
-
-[[inputs]]
-id = "api_port"
-type = "number"
-default = 8000
-min = 1024
-max = 65535
-[inputs.label]
-en = "Server port on the VM"
-zh-CN = "VM 服务端口"
-[inputs.help]
-en = "llama-server listens here. Do not use 8080."
-zh-CN = "llama-server 监听端口；不要使用 8080。"
+en = "Bearer key for the public OpenAI-compatible API (single-line ASCII, no spaces, e.g. sk-qwen4-...). Leave empty to generate a new random sk-qwen4-... key on every start."
+zh-CN = "公网 OpenAI 兼容 API 的 Bearer 密钥（单行 ASCII 字符、勿含空格或换行，建议 sk-qwen4-... 格式）。留空则每次启动重新生成随机密钥；填写固定值即可跨重启保持不变。"
 
 [run]
 script = "worker.sh"
@@ -184,12 +171,8 @@ id = "warmup"
 en = "Warm up and verify the API"
 zh-CN = "预热并验证 API"
 
-[[endpoints]]
-id = "api"
-port_input = "api_port"
-path = "/v1"
-health = "/health"
-kind = "openai"
-[endpoints.label]
-en = "OpenAI-compatible API and web chat"
-zh-CN = "OpenAI 兼容 API 与网页聊天"
+[[stages]]
+id = "tunnel"
+[stages.label]
+en = "Expose public HTTPS API (Cloudflare)"
+zh-CN = "开启 Cloudflare 公网 HTTPS API"

@@ -78,17 +78,25 @@ SERVER_LOG="$RUN_DIR/server.log"
 
 mkdir -p "$RUN_DIR"
 API_KEY_INPUT="${PLUGIN_INPUT_API_KEY:-}"
+API_KEY_INPUT=$(printf '%s' "$API_KEY_INPUT" | tr -d '\r\n')
 if [ -n "$API_KEY_INPUT" ]; then
+  if printf '%s' "$API_KEY_INPUT" | grep -q '[[:space:]]'; then
+    echo "api_key must be a single-line ASCII string without spaces"
+    exit 2
+  fi
   API_KEY="$API_KEY_INPUT"
   API_KEY_GENERATED=0
 else
-  API_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(20))')
+  API_KEY="sk-qwen4-$(python3 -c 'import secrets; print(secrets.token_hex(18))')"
   API_KEY_GENERATED=1
 fi
 printf '%s' "$API_KEY" > "$RUN_DIR/api-key"
 chmod 600 "$RUN_DIR/api-key" 2>/dev/null || true
 HB_PID=""
 SERVER_PID=""
+TUNNEL_PID=""
+TUNNEL_LOG="$RUN_DIR/cloudflared.log"
+PUBLIC_URL=""
 CURRENT_STAGE="check"
 CACHE_MODE="unknown"
 GPU_NAME="unknown"
@@ -165,6 +173,10 @@ cleanup() {
   fi
   STOPPING=1
   stop_heartbeat_loop
+  if [ -n "${TUNNEL_PID:-}" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+    kill "$TUNNEL_PID" 2>/dev/null || true
+    wait "$TUNNEL_PID" 2>/dev/null || true
+  fi
   if [ -n "${SERVER_PID:-}" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
     kill "$SERVER_PID" 2>/dev/null || true
     for _ in $(seq 1 20); do
@@ -696,7 +708,7 @@ start_once() {
   local args=(
     -m "$LOCAL_ROOT/$MODEL_REL"
     --ple "$LOCAL_ROOT/$ENGRAM_REL"
-    --host 0.0.0.0
+    --host 127.0.0.1
     --port "$API_PORT"
     --alias "$ALIAS"
     -c "$CONTEXT_SIZE"
@@ -889,15 +901,89 @@ except Exception: print("")
 PY
 )
 [ -n "$NCTX" ] || NCTX="$CONTEXT_SIZE"
+write_status "running" "warmup" "1.0" "Warm-up passed (${TPS} tok/s); starting Cloudflare public HTTPS tunnel..."
 
-OUTPUTS_JSON=$(python3 - "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$MODEL_ID" "$QUANT" "$NCTX" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$API_PORT" "$API_KEY" "$API_KEY_GENERATED" <<'PY'
+# ---------- Stage 6: Cloudflare public HTTPS tunnel ----------
+write_status "running" "tunnel" "0.2" "Preparing cloudflared for public HTTPS API..."
+CLOUDFLARED_BIN="/tmp/cloudflared"
+if command -v cloudflared >/dev/null 2>&1; then
+  CLOUDFLARED_BIN=$(command -v cloudflared)
+elif [ -n "${DRIVE_DIR:-}" ] && [ -x "$DRIVE_DIR/$CACHE_SUBDIR/cloudflared" ]; then
+  cp "$DRIVE_DIR/$CACHE_SUBDIR/cloudflared" "$CLOUDFLARED_BIN"
+  chmod +x "$CLOUDFLARED_BIN"
+elif [ ! -x "$CLOUDFLARED_BIN" ]; then
+  curl -fsSL --retry 3 --retry-delay 2 \
+    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+    -o "$CLOUDFLARED_BIN" || fail "Failed to download cloudflared."
+  chmod +x "$CLOUDFLARED_BIN"
+fi
+
+write_status "running" "tunnel" "0.5" "Opening Cloudflare quick tunnel to local llama-server..."
+rm -f "$TUNNEL_LOG"
+"$CLOUDFLARED_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:$API_PORT" >"$TUNNEL_LOG" 2>&1 &
+TUNNEL_PID=$!
+
+PUBLIC_URL=""
+for _ in $(seq 1 60); do
+  if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+    tail -n 30 "$TUNNEL_LOG" 2>/dev/null || true
+    fail "cloudflared exited before producing a public URL."
+  fi
+  PUBLIC_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | head -n1 || true)
+  if [ -n "$PUBLIC_URL" ]; then
+    break
+  fi
+  sleep 1
+done
+[ -n "$PUBLIC_URL" ] || { tail -n 30 "$TUNNEL_LOG" 2>/dev/null || true; fail "Timed out waiting for Cloudflare tunnel URL."; }
+
+write_status "running" "tunnel" "0.85" "Verifying public HTTPS API auth (401 without key, 200 with Bearer key)..."
+if ! python3 - "$PUBLIC_URL" "$API_KEY" <<'PY' >"$RUN_DIR/tunnel-verify.log" 2>&1
+import json, sys, time, urllib.error, urllib.request
+base, key = sys.argv[1:3]
+ok = False
+last_err = ""
+for _ in range(15):
+    try:
+        try:
+            urllib.request.urlopen(f"{base}/v1/models", timeout=10)
+            last_err = "expected 401 without key, got 200"
+        except urllib.error.HTTPError as e:
+            if e.code != 401:
+                last_err = f"expected 401 without key, got {e.code}"
+                time.sleep(2)
+                continue
+        req = urllib.request.Request(f"{base}/v1/models", headers={"Authorization": "Bearer " + key})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            body = json.load(r)
+            if r.status == 200 and body.get("data"):
+                ok = True
+                break
+    except Exception as exc:
+        last_err = str(exc)
+    time.sleep(2)
+if not ok:
+    raise SystemExit(f"Public tunnel verification failed: {last_err}")
+print("PUBLIC_TUNNEL_OK", base)
+PY
+then
+  cat "$RUN_DIR/tunnel-verify.log" 2>/dev/null || true
+  fail "Public Cloudflare tunnel verification failed; see tunnel-verify.log."
+fi
+
+PUBLIC_API_BASE="${PUBLIC_URL}/v1"
+OUTPUTS_JSON=$(python3 - "$PUBLIC_API_BASE" "$PUBLIC_URL" "$MODEL_ID" "$API_KEY" "$API_KEY_GENERATED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$QUANT" "$NCTX" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" <<'PY'
 import json,sys
-gpu,total,used,mem,cache,model,quant,nctx,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,port,api_key,api_key_generated=sys.argv[1:]
+pub_api,pub_url,model,api_key,api_key_generated,gpu,total,used,mem,cache,quant,nctx,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps=sys.argv[1:]
 print(json.dumps({
+ "public_api_base": pub_api,
+ "public_web_ui": pub_url,
+ "model_id": model,
+ "api_key": api_key if api_key_generated == "1" else "supplied-by-user",
+ "api_key_generated": api_key_generated == "1",
  "gpu": f"{gpu} ({used}/{total} MiB)",
  "host_memory_used": mem,
  "cache_source": cache,
- "model_id": model,
  "quant": quant,
  "n_ctx": int(float(nctx)),
  "moe_mode": moe_mode,
@@ -906,16 +992,19 @@ print(json.dumps({
  "engram_quant": engram,
  "mtp_enabled": mtp == "1",
  "vision_enabled": vision == "1",
- "warmup_predicted_per_second": float(tps or 0),
- "api_port": int(port),
- "api_key_generated": api_key_generated == "1",
- "api_key": api_key if api_key_generated == "1" else "supplied-by-user",
- "api_path": "/v1"
+ "warmup_predicted_per_second": float(tps or 0)
 }, ensure_ascii=False))
 PY
 )
-write_status "ready" "warmup" "1.0" "Qwen4-35B-A3B ($QUANT) ready: context ${NCTX}, ${FINAL_MOE_MODE} (ncmoe=${FINAL_N_CPU_MOE}, cache=${FINAL_MOE_CACHE_MIB} MiB), ${TPS} tok/s warm-up" "$OUTPUTS_JSON"
-echo "[ready] Qwen4 server ready on port $API_PORT"
+write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($QUANT) ready: ${PUBLIC_API_BASE} (${TPS} tok/s, ctx ${NCTX})" "$OUTPUTS_JSON"
+echo "[ready] Public OpenAI API Base: $PUBLIC_API_BASE"
+echo "[ready] Public Web Chat UI:     $PUBLIC_URL"
+echo "[ready] Model ID:               $MODEL_ID"
+if [ "$API_KEY_GENERATED" = "1" ]; then
+  echo "[ready] Generated API Key:      $API_KEY"
+else
+  echo "[ready] API Key:                (using user-supplied secret)"
+fi
 
 stop_heartbeat_loop
 touch_heartbeat
@@ -924,6 +1013,10 @@ while true; do
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     tail -n 30 "$SERVER_LOG" 2>/dev/null || true
     fail "llama-server exited unexpectedly."
+  fi
+  if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+    tail -n 30 "$TUNNEL_LOG" 2>/dev/null || true
+    fail "cloudflared tunnel exited unexpectedly."
   fi
   if curl -fsS -m 5 -H "Authorization: Bearer $API_KEY" "http://127.0.0.1:$API_PORT/slots" 2>/dev/null | grep -q '"is_processing"[[:space:]]*:[[:space:]]*true'; then
     touch_heartbeat
