@@ -466,15 +466,12 @@ download_fresh() {
   while kill -0 "$pid" 2>/dev/null; do
     local elapsed=$(( $(date +%s) - t0 ))
     local mib=0
-    while IFS= read -r rel; do
-      local got
-      got=$(file_size "$LOCAL_ROOT/$rel")
-      mib=$(( mib + got / 1024 / 1024 ))
-    done < <(required_rels)
+    mib=$(du -sm "$LOCAL_ROOT" 2>/dev/null | awk '{print $1}' || echo 0)
+    [ -n "$mib" ] || mib=0
     local prog
     prog=$(awk -v m="$mib" 'BEGIN{p=0.08+(m/45100.0)*0.72; if(p>0.80) p=0.80; printf "%.2f",p}')
-    write_status "running" "restore" "$prog" "Downloading model files steadily (single-stream, no hf_transfer): visible ${mib} MiB, ${elapsed}s"
-    sleep 15
+    write_status "running" "restore" "$prog" "Downloading model files steadily (single-stream, no hf_transfer): ${mib} MiB downloaded, ${elapsed}s"
+    sleep 10
   done
   if ! wait "$pid"; then
     tail -n 80 "$RUN_DIR/download.log" 2>/dev/null || true
@@ -977,7 +974,7 @@ then
 fi
 
 PUBLIC_API_BASE="${PUBLIC_URL}/v1"
-OUTPUTS_JSON=$(python3 - "$PUBLIC_API_BASE" "$PUBLIC_URL" "$MODEL_ID" "$API_KEY" "$API_KEY_GENERATED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$QUANT" "$NCTX" "$PARALLEL" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" <<'PY'
+OUTPUTS_JSON=$(python3 - "$PUBLIC_API_BASE" "$PUBLIC_URL" "$MODEL_ID" "$API_KEY" "$API_KEY_GENERATED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" <<'PY'
 import json,sys
 pub_api,pub_url,model,api_key,api_key_generated,gpu,total,used,mem,cache,quant,nctx,parallel,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps=sys.argv[1:]
 nctx_i = int(float(nctx))

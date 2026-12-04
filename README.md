@@ -65,7 +65,7 @@ In Colab Playground v0.6.0 choose **Plugins → Install a plugin**, paste:
 https://github.com/wangdada8208/colab-plugin-qwen4-35b-a3b
 ```
 
-The manifest is `api = 1`, declares only `needs = ["hf_token"]`, requests `accelerator = "L4"`, `min_vram_mib = 22000`, and deliberately does **not** put `drive` in `needs`. If the selected runtime already has Google Drive mounted, the worker detects `/content/drive/MyDrive/Qwen4-35B-A3B-Cache` and restores it; otherwise it falls back to stable single-stream downloads and a first-time source build.
+The manifest is `api = 1`, declares `needs = ["hf_token", "drive"]`, requests `accelerator = "L4"`, and `min_vram_mib = 22000`. Turn on **Connect Google Drive** in the run form to restore `/content/drive/MyDrive/Qwen4-35B-A3B-Cache` (model files + precompiled `sm_89` binary) in ~1–2 minutes; if Drive is left off, the worker falls back to stable single-stream downloads and a first-time source build.
 
 ## Privacy and security
 
