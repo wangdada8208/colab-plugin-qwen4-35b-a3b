@@ -49,10 +49,10 @@ MODEL_SIZE=24719106144
 ENGRAM_Q8_SIZE=21760487616
 ENGRAM_IQ4_SIZE=11520258240
 MMPROJ_SIZE=902822144
-MODEL_SHA256="8d4b175fdcb7acbdeb9e32691c811bd5620079f8e6b99b11c08ea4e1e1b1ff4a"
-ENGRAM_Q8_SHA256="5fb08630e8aaa664419b817896036d57005457d2422e7bd892e2b5a4bb63940c"
-ENGRAM_IQ4_SHA256="a123fe95e18146ed20da6691b39f53da98f00e56aed66c23db8d18285ca12025"
-MMPROJ_SHA256="beca5fad36477188ac01a99c14d5899a2f7d06f4f9456be0610191b42b30c47f"
+MODEL_SHA256="c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+ENGRAM_Q8_SHA256="0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec"
+ENGRAM_IQ4_SHA256="da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b"
+MMPROJ_SHA256="db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
 
 LOCAL_ROOT="/content/qwen4-cache"
 LLAMA_BIN_DIR="/content/llama-bin"
@@ -345,8 +345,7 @@ PY
 }
 
 write_jobs_json() {
-  python3 - "$RUN_DIR/jobs.json" <<'PY'
-import json, sys
+  python3 -c 'import json, sys
 out = sys.argv[1]
 jobs = []
 for line in sys.stdin:
@@ -356,8 +355,7 @@ for line in sys.stdin:
     rel, size, sha = line.split("\t", 2)
     jobs.append({"rel": rel, "size": int(size), "sha256": sha})
 with open(out, "w", encoding="utf-8") as f:
-    json.dump(jobs, f, indent=2)
-PY
+    json.dump(jobs, f, indent=2)' "$RUN_DIR/jobs.json"
 }
 
 prepare_jobs_json() {
