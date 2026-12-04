@@ -44,15 +44,15 @@ zh-CN = "默认是方案二目标：262144 tokens（256K）。"
 [[inputs]]
 id = "moe_cache_mib"
 type = "number"
-default = 14000
+default = 13000
 min = 0
 max = 20000
 [inputs.label]
 en = "MoE expert GPU cache (MiB)"
 zh-CN = "MoE 专家显存缓存（MiB）"
 [inputs.help]
-en = "VRAM cache for CPU-offloaded MoE experts. The default is a conservative initial value and is meant to be calibrated on a real L4."
-zh-CN = "主机内存中 MoE 专家在显存里的热缓存。默认值是先保守设定的初始值，应以真机 L4 实测值为准。"
+en = "VRAM cache for CPU-offloaded MoE experts. The default was validated on a real Colab L4 with 256K context, Q8 KV, MTP and vision enabled."
+zh-CN = "主机内存中 MoE 专家在显存里的热缓存。默认值已在真机 Colab L4 上按 256K 上下文、Q8 KV、MTP 与视觉同开实测验证。"
 
 [[inputs]]
 id = "engram_quant"
@@ -89,6 +89,17 @@ zh-CN = "启用视觉编码器"
 [inputs.help]
 en = "Loads mmproj-BF16.gguf for image inputs. Turn off to save a little VRAM."
 zh-CN = "加载 mmproj-BF16.gguf 以支持图片输入；关闭可略省显存。"
+
+[[inputs]]
+id = "api_key"
+type = "secret"
+required = false
+[inputs.label]
+en = "API key (optional)"
+zh-CN = "API 密钥（可选）"
+[inputs.help]
+en = "Bearer key for the OpenAI-compatible API. Leave empty to generate a random runtime key."
+zh-CN = "OpenAI 兼容 API 的 Bearer 密钥；留空则每次运行自动生成随机密钥。"
 
 [[inputs]]
 id = "api_port"

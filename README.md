@@ -13,8 +13,8 @@ This public repository contains two ways to run `unsloth/Qwen4-35B-A3B-GGUF` on 
 - Engram table: `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file` (optional `IQ4_NL` in the plugin)
 - Vision projector: `mmproj-BF16.gguf`
 - Context: `262144` tokens
-- KV cache: `-ctk q8_0 -ctv q8_0 -fa on`
-- MoE offload/cache: `-cmoe --moe-cache-mib 14000 --moe-cache-cpu-share 0.0` (the default is a starting value to be calibrated on a real L4)
+- KV cache: `-ctk q8_0 -ctv q8_0 -fa on`; the micro-batch size is fixed at `-ub 256` to avoid a known prompt-shape-dependent CUDA/cuBLAS MoE crash in current upstream Qwen4 builds
+- MoE offload/cache: `-cmoe --moe-cache-mib 13000 --moe-cache-cpu-share 0.0` (validated on a real Colab L4; 13500 MiB started but crashed during inference, while 13000 MiB passed health, chat and long-prefill checks)
 - Engram offload: `--ple ... --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`
 - MTP speculative decoding: `--spec-type draft-mtp`
 - Official Qwen4 thinking sampling defaults: `--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0`
@@ -24,6 +24,20 @@ This public repository contains two ways to run `unsloth/Qwen4-35B-A3B-GGUF` on 
 ```bash
 cmake -DBUILD_SHARED_LIBS=OFF -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
 ```
+
+
+## Real L4 validation (2026-12-04)
+
+Measured on a Google Colab L4 (`NVIDIA L4`, 23034 MiB VRAM, about 52 GiB host RAM) using llama.cpp commit `59b716523f1ba73be12a9f0f51eb4c072b7fa523` built for `sm_89`:
+
+- Google Drive cache restore: 44.13 GiB in 498.8 s (90.6 MiB/s), with SHA-256 verification.
+- Final stable MoE cache: `--moe-cache-mib 13000`. `--moe-cache-mib 14000` failed startup on a 860.98 MiB CUDA allocation; `13500` became healthy but crashed during inference, so 13000 is the validated default.
+- Health and API: `/health` 200 without a key; `/v1/models` 401 without or with a wrong key, 200 with the runtime Bearer key.
+- 256K configuration: 22136 MiB / 23034 MiB VRAM after a long-prefill test; host process RSS about 25.1 GB and about 49 GiB host memory available.
+- Speed: first Chinese + code answer generated 220 tokens at 25.54 tok/s with MTP acceptance 119/298 (39.9%); a warm 2749-token prompt processed at 261.55 tok/s; a 16528-token long prompt processed at 97.22 tok/s and answered a retrieval question correctly.
+- Reasoning effort capability reported by the server: `low`, `high`, `xhigh`; `off`/`none` disables reasoning through llama.cpp's OpenAI-compatible handling.
+
+The current upstream Qwen4/MoE CUDA path can crash for some prompt shapes with the default micro-batch size. This repository therefore uses `-ub 256`, matching the workaround documented in [ggml-org/llama.cpp#28377](https://github.com/ggml-org/llama.cpp/issues/28377).
 
 ## Notebook flow
 
@@ -46,13 +60,13 @@ https://github.com/wangdada8208/colab-plugin-qwen4-35b-a3b
 
 The manifest is `api = 1`, declares only `needs = ["hf_token"]`, requests `accelerator = "L4"`, `min_vram_mib = 22000`, and deliberately does **not** put `drive` in `needs`. If the selected runtime already has Google Drive mounted, the worker detects `/content/drive/MyDrive/Qwen4-35B-A3B-Cache` and restores it; otherwise it falls back to stable single-stream downloads and a first-time source build.
 
-The endpoint exposes llama.cpp's web chat at `/` and an OpenAI-compatible API at `/v1` on the same port (default `8000`).
+The endpoint exposes llama.cpp's web chat at `/` and an OpenAI-compatible API at `/v1` on the same port (default `8000`). The worker protects `/v1` with a random generated Bearer key unless the optional `api_key` input is supplied; `/health` remains public as required for orchestration.
 
 ## Privacy and security
 
 - This repository must not contain email addresses, access tokens, Tailscale IP addresses, private machine paths or workspace identifiers.
 - No token or private address is hard-coded. Hugging Face authentication is optional and supplied only through Colab Playground's `hf_token` capability.
-- The notebook generates a random API key at runtime; the key is not stored in this repository.
+- The notebook and plugin generate a random API key at runtime and pass it through a mode-0600 file instead of the process command line; the key is not stored in this repository.
 - Cloudflare temporary tunnels are optional. Native Colab port forwarding is the default.
 
 ## License

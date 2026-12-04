@@ -24,7 +24,7 @@ case "$CACHE_SUBDIR" in
 esac
 
 CONTEXT_SIZE="${PLUGIN_INPUT_CONTEXT_SIZE:-262144}"
-MOE_CACHE_MIB="${PLUGIN_INPUT_MOE_CACHE_MIB:-14000}"
+MOE_CACHE_MIB="${PLUGIN_INPUT_MOE_CACHE_MIB:-13000}"
 ENGRAM_QUANT="${PLUGIN_INPUT_ENGRAM_QUANT:-Q8_0}"
 ENABLE_MTP_IN="${PLUGIN_INPUT_ENABLE_MTP:-1}"
 ENABLE_VISION_IN="${PLUGIN_INPUT_ENABLE_VISION:-1}"
@@ -61,6 +61,16 @@ ARCHIVE_NAME="llama-server-l4-sm89.tar.zst"
 SERVER_LOG="$RUN_DIR/server.log"
 
 mkdir -p "$RUN_DIR"
+API_KEY_INPUT="${PLUGIN_INPUT_API_KEY:-}"
+if [ -n "$API_KEY_INPUT" ]; then
+  API_KEY="$API_KEY_INPUT"
+  API_KEY_GENERATED=0
+else
+  API_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(20))')
+  API_KEY_GENERATED=1
+fi
+printf '%s' "$API_KEY" > "$RUN_DIR/api-key"
+chmod 600 "$RUN_DIR/api-key" 2>/dev/null || true
 HB_PID=""
 SERVER_PID=""
 CURRENT_STAGE="check"
@@ -660,6 +670,7 @@ start_once() {
     -ctk q8_0
     -ctv q8_0
     -fa on
+    -ub 256
     -cmoe
     --moe-cache-mib "$cache_mib"
     --moe-cache-cpu-share 0.0
@@ -672,7 +683,7 @@ start_once() {
     --top-k 20
     --min-p 0.0
     --fit off
-    --allow-unauthenticated-tools
+    --api-key-file "$RUN_DIR/api-key"
   )
   if [ "$ENABLE_MTP" = "1" ]; then
     args+=(--spec-type draft-mtp)
@@ -748,10 +759,10 @@ if [ "$START_OK" != "1" ]; then
   fail "llama-server did not become healthy at any MoE cache setting tried: ${UNIQUE_ATTEMPTS[*]}."
 fi
 
-MODEL_ID=$(python3 - "$API_PORT" <<'PY' 2>/dev/null || echo "$ALIAS"
+MODEL_ID=$(python3 - "$API_PORT" "$API_KEY" <<'PY' 2>/dev/null || echo "$ALIAS"
 import json,sys,urllib.request
 try:
-    with urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/v1/models",timeout=5) as r:
+    with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/v1/models",headers={"Authorization":"Bearer "+sys.argv[2]}),timeout=5) as r:
         data=json.load(r)
     print((data.get("data") or [{}])[0].get("id") or "")
 except Exception:
@@ -764,9 +775,9 @@ write_status "running" "backend" "1.0" "llama-server healthy with MoE cache ${FI
 
 # ---------- Stage 5: warm-up and ready ----------
 write_status "running" "warmup" "0.25" "Sending a real Chinese + coding warm-up request with reasoning_effort=low..."
-if ! python3 - "$API_PORT" "$RUN_DIR/warmup.json" <<'PY' >"$RUN_DIR/warmup.log" 2>&1
+if ! python3 - "$API_PORT" "$RUN_DIR/warmup.json" "$API_KEY" <<'PY' >"$RUN_DIR/warmup.log" 2>&1
 import json, sys, urllib.request
-port, out_path = sys.argv[1:3]
+port, out_path, api_key = sys.argv[1:4]
 payload = {
     "model": "Qwen4-35B-A3B",
     "messages": [{"role": "user", "content": "请用中文简明解释什么是 KV cache，然后写一个 Python 函数 quicksum(n)，返回 1 到 n 的和。"}],
@@ -780,7 +791,7 @@ payload = {
 req = urllib.request.Request(
     f"http://127.0.0.1:{port}/v1/chat/completions",
     data=json.dumps(payload).encode(),
-    headers={"Content-Type": "application/json"},
+    headers={"Content-Type": "application/json", "Authorization": "Bearer "+api_key},
     method="POST",
 )
 with urllib.request.urlopen(req, timeout=900) as r:
@@ -808,19 +819,19 @@ try:
 except Exception: print(0)
 PY
 )
-NCTX=$(python3 - "$API_PORT" <<'PY' 2>/dev/null || echo "$CONTEXT_SIZE"
+NCTX=$(python3 - "$API_PORT" "$API_KEY" <<'PY' 2>/dev/null || echo "$CONTEXT_SIZE"
 import json,sys,urllib.request
 try:
- with urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/props",timeout=5) as r: d=json.load(r)
+ with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/props",headers={"Authorization":"Bearer "+sys.argv[2]}),timeout=5) as r: d=json.load(r)
  print((d.get('default_generation_settings') or {}).get('n_ctx') or "")
 except Exception: print("")
 PY
 )
 [ -n "$NCTX" ] || NCTX="$CONTEXT_SIZE"
 
-OUTPUTS_JSON=$(python3 - "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$MODEL_ID" "$NCTX" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$API_PORT" <<'PY'
+OUTPUTS_JSON=$(python3 - "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$MODEL_ID" "$NCTX" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$API_PORT" "$API_KEY" "$API_KEY_GENERATED" <<'PY'
 import json,sys
-gpu,total,used,mem,cache,model,nctx,moe,engram,mtp,vision,tps,port=sys.argv[1:13]
+gpu,total,used,mem,cache,model,nctx,moe,engram,mtp,vision,tps,port,api_key,api_key_generated=sys.argv[1:15]
 print(json.dumps({
  "gpu": f"{gpu} ({used}/{total} MiB)",
  "host_memory_used": mem,
@@ -833,6 +844,8 @@ print(json.dumps({
  "vision_enabled": vision == "1",
  "warmup_predicted_per_second": float(tps or 0),
  "api_port": int(port),
+ "api_key_generated": api_key_generated == "1",
+ "api_key": api_key if api_key_generated == "1" else "supplied-by-user",
  "api_path": "/v1"
 }, ensure_ascii=False))
 PY
@@ -848,7 +861,7 @@ while true; do
     tail -n 30 "$SERVER_LOG" 2>/dev/null || true
     fail "llama-server exited unexpectedly."
   fi
-  if curl -fsS -m 5 "http://127.0.0.1:$API_PORT/slots" 2>/dev/null | grep -q '"is_processing"[[:space:]]*:[[:space:]]*true'; then
+  if curl -fsS -m 5 -H "Authorization: Bearer $API_KEY" "http://127.0.0.1:$API_PORT/slots" 2>/dev/null | grep -q '"is_processing"[[:space:]]*:[[:space:]]*true'; then
     touch_heartbeat
   fi
 done
