@@ -5,7 +5,7 @@
 This public repository contains two ways to run `unsloth/Qwen4-35B-A3B-GGUF` on a Google Colab L4 with a 256K context:
 
 1. a four-cell notebook that builds a Google Drive cache on a free CPU runtime, compiles an `sm_89` CUDA build of upstream `ggml-org/llama.cpp` once, restores it in seconds, and starts the Route-B tuned L4 server;
-2. a Colab Playground v0.6.0 plugin (`plugin.toml` + lightweight `worker.sh`) for one-click deployment with selectable `quant`, `enable_vision`, `enable_mtp`, `moe_mode`, `n_cpu_moe`, and `moe_cache_mib`.
+2. a Colab Playground v0.6.0 plugin (`plugin.toml` + lightweight `worker.sh`) for one-click deployment with selectable `model_source`, `verify_sha256`, `quant`, `enable_vision`, `enable_mtp`, `moe_mode`, `n_cpu_moe`, and `moe_cache_mib`.
 
 ## Route-B defaults (256K L4 peak performance)
 
@@ -52,7 +52,7 @@ Open the notebook above, then:
 
 1. **Cell 1 — free CPU runtime:** mount Drive, check free space, download and SHA-256-verify the selected `QUANT` (`UD-IQ4_XS` default or `UD-Q4_K_XL`), `engram-Q8_0`, and `mmproj-BF16` into `MyDrive/Qwen4-35B-A3B-Cache/`, and merge into `manifest.json`. Designed for a zero-compute-unit CPU runtime.
 2. **Cell 2 — short L4 runtime:** compile `llama-server` for `sm_89` once and cache `llama-server-l4-sm89.tar.zst` in Drive; later runs extract it in seconds.
-3. **Cell 3 — L4 validation:** restore the cache to fast local SSD, launch Qwen4 with the 256K context and Route-B optimal profile, run health/model/chat checks, and print VRAM, RAM and tokens/s.
+3. **Cell 3 — L4 validation:** restore the model with `MODEL_SOURCE` (`hf-fast` by default: aria2 2-file x 16-connection direct Hugging Face pull; `drive`: 2-worker Drive restore), optionally verify full SHA-256 with `VERIFY_SHA256`, launch Qwen4 with the 256K context and Route-B optimal profile, run health/model/chat checks, and print VRAM, RAM and tokens/s.
 4. **Cell 4 — access:** show Colab's native port-forwarded web chat link and optionally start a temporary Cloudflare tunnel protected by the Bearer API key; with Drive connected, the first run saves one fixed key in the cache folder and later runs reuse it.
 
 Each cell is idempotent. Do not keep an L4 runtime running after validation; disconnect and delete it.
@@ -65,7 +65,20 @@ In Colab Playground v0.6.0 choose **Plugins → Install a plugin**, paste:
 https://github.com/wangdada8208/colab-plugin-qwen4-35b-a3b
 ```
 
-The manifest is `api = 1`, declares `needs = ["hf_token", "drive"]`, requests `accelerator = "L4"`, and `min_vram_mib = 22000`. Turn on **Connect Google Drive** in the run form to restore `/content/drive/MyDrive/Qwen4-35B-A3B-Cache` in ~1–2 minutes. v0.4.0 also reuses a Drive-cached `cloudflared`, tops up partial model caches instead of redownloading complete files, installs the compiler toolchain only when a source build is really needed, and keeps one reusable Bearer key in the cache folder's mode-0600 `.api_key`. If Drive is left off, the worker falls back to stable single-stream downloads, an ephemeral key, and a first-time source build.
+The manifest is `api = 1`, declares `needs = ["hf_token", "drive"]`, requests `accelerator = "L4"`, and `min_vram_mib = 22000`.
+
+### v0.4.1 fast-start architecture
+
+- **Default `model_source = "hf-fast"`:** the precompiled `llama-server`, `cloudflared`, and persistent mode-0600 `.api_key` are still read from the Google Drive cache in seconds, but the 40 GB model files are pulled directly from Hugging Face through aria2.
+- **Concurrent downloader:** up to two missing files are downloaded at the same time; each aria2 process uses `-x 16 -s 16 -k 16M` with resume enabled. An optional Hugging Face token is passed through a temporary mode-0600 aria2 configuration file, never through the process command line.
+- **Atomic and resumable:** files download into `$LOCAL_ROOT/.hf-fast-stage` and are moved into their final paths only after the exact byte count (or optional full SHA-256) matches, so incomplete files are not mistaken for complete models.
+- **Fast default verification:** `verify_sha256` defaults to off. The worker checks exact byte sizes (`MODEL_SIZE`, `ENGRAM_Q8_SIZE`, `MMPROJ_SIZE`), avoiding roughly 1.5–2 minutes of local CPU hashing for 40 GB. Turn it on for full byte-by-byte SHA-256 verification.
+- **Fallback order in `hf-fast`:** if aria2 fails, a complete Drive cache is restored with two parallel copy workers; otherwise the worker tries normal `huggingface_hub` mode and then stable single-stream mode. In `hf-fast` mode the 40 GB model files are **never written back to Drive**, avoiding a second long FUSE write.
+- **`model_source = "drive"`:** prefer the Drive cache and copy it to local SSD with two parallel workers. If the Drive cache is partial, complete files are copied first and only missing files are downloaded; in this mode newly downloaded files are saved back to Drive for future runs.
+- **Progress:** restore status reports downloaded MiB / total MiB, percentage, live MiB/s, and elapsed seconds every five seconds during direct download.
+- **Bootstrap compatibility:** `worker.sh` accepts any `scripts/run.sh` version in the `0.4.*` compatibility line, so later `0.4.x` patches do not break already installed bootstrappers.
+
+These changes are designed to reduce the cold-start bottleneck caused by single-stream Drive FUSE copies, mandatory 40 GB local SHA-256 hashing, and avoidable source compilation. The heavy binary/key assets still use Drive; only the large model payload uses the faster direct path by default.
 
 ## Privacy and security
 

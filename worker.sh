@@ -5,7 +5,8 @@ set -euo pipefail
 RUN_DIR="${PLUGIN_RUN_DIR:-/tmp/qwen4-plugin-run}"
 STATUS_FILE="${PLUGIN_STATUS_FILE:-$RUN_DIR/status.json}"
 HEARTBEAT_FILE="${PLUGIN_HEARTBEAT:-$RUN_DIR/heartbeat}"
-EXPECTED_RUN_VERSION="0.4.0"
+EXPECTED_RUN_VERSION="0.4.1"
+COMPAT_RUN_VERSION_PREFIX="${EXPECTED_RUN_VERSION%.*}."
 mkdir -p "$RUN_DIR"
 date -u +%s > "$HEARTBEAT_FILE" 2>/dev/null || true
 
@@ -36,7 +37,13 @@ FETCH_LOG="$RUN_DIR/fetch.log"
 validate_worker() {
   [ -s "$TARGET.tmp" ] || return 1
   bash -n "$TARGET.tmp" 2>>"$FETCH_LOG" || return 1
-  grep -q "^QWEN4_RUN_VERSION=\"$EXPECTED_RUN_VERSION\"$" "$TARGET.tmp"
+  local run_version
+  run_version=$(sed -n 's/^QWEN4_RUN_VERSION="\([^"]*\)"$/\1/p' "$TARGET.tmp" | head -n 1)
+  [ -n "$run_version" ] || return 1
+  case "$run_version" in
+    "$COMPAT_RUN_VERSION_PREFIX"*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 fetched=0

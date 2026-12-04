@@ -2,7 +2,7 @@
 # Colab Playground worker for unsloth/Qwen4-35B-A3B-GGUF on an L4 runtime.
 set -euo pipefail
 
-QWEN4_RUN_VERSION="0.4.0"
+QWEN4_RUN_VERSION="0.4.1"
 RUN_DIR="${PLUGIN_RUN_DIR:-/tmp/qwen4-plugin-run}"
 STATUS_FILE="${PLUGIN_STATUS_FILE:-$RUN_DIR/status.json}"
 HEARTBEAT_FILE="${PLUGIN_HEARTBEAT:-$RUN_DIR/heartbeat}"
@@ -10,9 +10,6 @@ DRIVE_DIR="${PLUGIN_DRIVE_DIR:-}"
 if [ -n "${PLUGIN_HF_TOKEN:-}" ]; then
   export HF_TOKEN="$PLUGIN_HF_TOKEN"
 fi
-export HF_HUB_ENABLE_HF_TRANSFER=0
-export HF_HUB_DISABLE_XET=1
-
 CACHE_SUBDIR="${PLUGIN_INPUT_CACHE_DIR:-Qwen4-35B-A3B-Cache}"
 CACHE_SUBDIR="${CACHE_SUBDIR#/}"
 CACHE_SUBDIR="${CACHE_SUBDIR%/}"
@@ -20,6 +17,13 @@ CACHE_SUBDIR="${CACHE_SUBDIR%/}"
 case "$CACHE_SUBDIR" in
   *..*) echo "cache_dir must not contain '..'"; exit 2 ;;
 esac
+
+MODEL_SOURCE="${PLUGIN_INPUT_MODEL_SOURCE:-hf-fast}"
+case "$MODEL_SOURCE" in
+  hf-fast|drive) ;;
+  *) echo "model_source must be hf-fast or drive (got: $MODEL_SOURCE)"; exit 2 ;;
+esac
+VERIFY_SHA256_IN="${PLUGIN_INPUT_VERIFY_SHA256:-0}"
 
 CONTEXT_SIZE="${PLUGIN_INPUT_CONTEXT_SIZE:-262144}"
 PARALLEL="${PLUGIN_INPUT_PARALLEL:-1}"
@@ -44,6 +48,8 @@ bool_enabled() {
 }
 if bool_enabled "$ENABLE_MTP_IN"; then ENABLE_MTP=1; else ENABLE_MTP=0; fi
 if bool_enabled "$ENABLE_VISION_IN"; then ENABLE_VISION=1; else ENABLE_VISION=0; fi
+if bool_enabled "$VERIFY_SHA256_IN"; then VERIFY_SHA256=1; else VERIFY_SHA256=0; fi
+export QWEN4_VERIFY_SHA256="$VERIFY_SHA256"
 
 MODEL_REPO="unsloth/Qwen4-35B-A3B-GGUF"
 case "$QUANT" in
@@ -233,14 +239,35 @@ file_size() {
   stat -c '%s' "$1" 2>/dev/null || echo 0
 }
 
+sha256_of_file() {
+  sha256sum "$1" 2>/dev/null | awk '{print $1}'
+}
+
+file_matches_expected() {
+  local root="$1"
+  local rel="$2"
+  local path="$root/$rel"
+  local want got sha digest
+  want="$(expected_size_for "$rel")"
+  got="$(file_size "$path")"
+  if [ ! -f "$path" ] || [ "$got" != "$want" ]; then
+    return 1
+  fi
+  if [ "$VERIFY_SHA256" = "1" ]; then
+    sha="$(expected_sha_for "$rel")"
+    if [ -n "$sha" ]; then
+      digest="$(sha256_of_file "$path")"
+      [ "$digest" = "$sha" ] || return 1
+    fi
+  fi
+  return 0
+}
+
 files_ready_in() {
   local root="$1"
-  local rel path want got
+  local rel
   while IFS= read -r rel; do
-    path="$root/$rel"
-    want="$(expected_size_for "$rel")"
-    got="$(file_size "$path")"
-    if [ ! -f "$path" ] || [ "$got" != "$want" ]; then
+    if ! file_matches_expected "$root" "$rel"; then
       return 1
     fi
   done < <(required_rels)
@@ -249,16 +276,24 @@ files_ready_in() {
 
 write_cache_tool() {
   cat > "$RUN_DIR/cache_tool.py" <<'PY'
+import concurrent.futures
 import hashlib
 import json
 import os
+import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 
 try:
     CHUNK = max(1, min(64, int(os.environ.get("QWEN4_COPY_CHUNK_MIB", "8")))) * 1024 * 1024
 except ValueError:
     CHUNK = 8 * 1024 * 1024
+
+
+def truthy(value):
+    return str(value or "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
 def fsync_dir(path):
@@ -283,9 +318,40 @@ def write_progress(path, done, total, rel):
     os.replace(tmp, path)
 
 
-def sha256_file(path, progress_path=None, rel="", done0=0, total=0):
+class Progress:
+    def __init__(self, path, total):
+        self.path = path
+        self.total = total
+        self.lock = threading.Lock()
+        self.completed = 0
+        self.active = {}
+        self.current_rel = "preparing"
+
+    def _write_locked(self):
+        done = self.completed + sum(self.active.values())
+        write_progress(self.path, done, self.total, self.current_rel)
+
+    def update(self, rel, done):
+        with self.lock:
+            self.active[rel] = done
+            self.current_rel = rel
+            self._write_locked()
+
+    def discard(self, rel):
+        with self.lock:
+            self.active.pop(rel, None)
+            self._write_locked()
+
+    def finish(self, rel, size):
+        with self.lock:
+            self.active.pop(rel, None)
+            self.completed += size
+            self.current_rel = rel
+            self._write_locked()
+
+
+def sha256_file(path):
     h = hashlib.sha256()
-    done = 0
     buf = bytearray(CHUNK)
     view = memoryview(buf)
     with open(path, "rb") as f:
@@ -294,15 +360,23 @@ def sha256_file(path, progress_path=None, rel="", done0=0, total=0):
             if not n:
                 break
             h.update(view[:n])
-            done += n
-            if progress_path and done % (64 * 1024 * 1024) < CHUNK:
-                write_progress(progress_path, done0 + done, total, rel)
     return h.hexdigest()
 
 
-def copy_verified_stream(src, dst, size, sha, progress_path, done_total, total, rel):
+def file_ok(path, size, sha, verify=False):
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) != int(size):
+            return False
+    except OSError:
+        return False
+    if truthy(verify) and sha:
+        return sha256_file(path) == sha
+    return True
+
+
+def copy_verified_stream(src, dst, size, sha, progress, rel, verify=False):
     tmp = dst + ".tmp"
-    h = hashlib.sha256()
+    h = hashlib.sha256() if truthy(verify) else None
     copied = 0
     buf = bytearray(CHUNK)
     view = memoryview(buf)
@@ -314,20 +388,23 @@ def copy_verified_stream(src, dst, size, sha, progress_path, done_total, total, 
                     break
                 chunk = view[:n]
                 fout.write(chunk)
-                h.update(chunk)
+                if h is not None:
+                    h.update(chunk)
                 copied += n
+                if copied > size:
+                    raise RuntimeError(f"source grew beyond expected size for {rel}: {copied} > {size}")
                 if copied % (64 * 1024 * 1024) < CHUNK:
-                    write_progress(progress_path, done_total + copied, total, rel)
+                    progress.update(rel, copied)
             fout.flush()
             os.fsync(fout.fileno())
         if copied != size:
-            raise SystemExit(f"size mismatch for {rel}: got {copied}, want {size}")
-        digest = h.hexdigest()
-        if sha and digest != sha:
-            raise SystemExit(f"sha256 mismatch for {rel}: got {digest}, want {sha}")
+            raise RuntimeError(f"size mismatch for {rel}: got {copied}, want {size}")
+        if h is not None and sha and h.hexdigest() != sha:
+            raise RuntimeError(f"sha256 mismatch for {rel}: got {h.hexdigest()}, want {sha}")
         os.replace(tmp, dst)
         fsync_dir(os.path.dirname(dst))
     except Exception:
+        progress.discard(rel)
         try:
             os.remove(tmp)
         except OSError:
@@ -335,53 +412,265 @@ def copy_verified_stream(src, dst, size, sha, progress_path, done_total, total, 
         raise
 
 
-def copy_jobs(jobs_path, src_root, dst_root, progress_path):
+def copy_one(job, src_root, dst_root, progress, verify=False):
+    rel, size, sha = job["rel"], int(job["size"]), job.get("sha256") or ""
+    src = os.path.join(src_root, rel)
+    dst = os.path.join(dst_root, rel)
+    if file_ok(dst, size, sha, verify):
+        progress.finish(rel, size)
+        return {"rel": rel, "bytes": size, "reused": True}
+    if os.path.lexists(dst):
+        os.remove(dst)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    progress.update(rel, 0)
+    copy_verified_stream(src, dst, size, sha, progress, rel, verify)
+    progress.finish(rel, size)
+    return {"rel": rel, "bytes": size, "reused": False}
+
+
+def copy_jobs(jobs_path, src_root, dst_root, progress_path, verify_value=None):
     with open(jobs_path, encoding="utf-8") as f:
         jobs = json.load(f)
+    verify = truthy(verify_value if verify_value is not None else os.environ.get("QWEN4_VERIFY_SHA256", "0"))
+    try:
+        workers = int(os.environ.get("QWEN4_COPY_WORKERS", "2"))
+    except ValueError:
+        workers = 2
+    workers = max(1, min(8, workers))
     total = sum(int(j["size"]) for j in jobs)
-    done_total = 0
-    for job in jobs:
-        rel, size, sha = job["rel"], int(job["size"]), job.get("sha256") or ""
-        src = os.path.join(src_root, rel)
-        dst = os.path.join(dst_root, rel)
-        if os.path.exists(dst) and os.path.getsize(dst) == size:
-            if not sha or sha256_file(dst, progress_path, rel, done_total, total) == sha:
-                done_total += size
-                write_progress(progress_path, done_total, total, rel)
-                continue
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        copy_verified_stream(src, dst, size, sha, progress_path, done_total, total, rel)
-        done_total += size
-        write_progress(progress_path, done_total, total, rel)
-    print(json.dumps({"ok": True, "bytes": total}, sort_keys=True))
+    progress = Progress(progress_path, total)
+    if not jobs:
+        print(json.dumps({"ok": True, "bytes": 0, "workers": workers, "verify_sha256": verify}, sort_keys=True))
+        return
+
+    results = []
+    errors = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
+        futures = {pool.submit(copy_one, job, src_root, dst_root, progress, verify): job for job in jobs}
+        for fut in concurrent.futures.as_completed(futures):
+            job = futures[fut]
+            try:
+                results.append(fut.result())
+            except Exception as exc:
+                errors.append(f"{job.get('rel', '<unknown>')}: {exc}")
+    if errors:
+        raise SystemExit("copy failed: " + "; ".join(errors))
+    print(json.dumps({
+        "ok": True,
+        "bytes": total,
+        "workers": workers,
+        "verify_sha256": verify,
+        "reused": sum(1 for r in results if r.get("reused")),
+    }, sort_keys=True))
 
 
-def download(repo, root, jobs_path):
-    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
-    os.environ["HF_HUB_DISABLE_XET"] = "1"
+def configure_hf_mode(mode):
+    if mode == "single":
+        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+        os.environ["HF_HUB_DISABLE_XET"] = "1"
+    elif mode == "normal":
+        os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
+        os.environ.pop("HF_HUB_DISABLE_XET", None)
+
+
+def download(repo, root, jobs_path, verify_value=None, mode="normal"):
+    verify = truthy(verify_value if verify_value is not None else os.environ.get("QWEN4_VERIFY_SHA256", "0"))
+    configure_hf_mode(mode)
     from huggingface_hub import hf_hub_download
     with open(jobs_path, encoding="utf-8") as f:
         jobs = json.load(f)
     for job in jobs:
         rel, size, sha = job["rel"], int(job["size"]), job.get("sha256") or ""
         dest = os.path.join(root, rel)
-        if os.path.exists(dest) and os.path.getsize(dest) == size:
-            if not sha or sha256_file(dest) == sha:
-                print(f"already complete: {rel}", flush=True)
-                continue
+        if file_ok(dest, size, sha, verify):
+            print(f"already complete: {rel}", flush=True)
+            continue
+        if os.path.lexists(dest):
             os.remove(dest)
-        print(f"downloading: {rel}", flush=True)
+        print(f"downloading ({mode}): {rel}", flush=True)
         path = hf_hub_download(repo_id=repo, filename=rel, local_dir=root)
         if os.path.getsize(path) != size:
             raise SystemExit(f"downloaded size mismatch for {rel}: {os.path.getsize(path)} != {size}")
-        digest = sha256_file(path)
-        if sha and digest != sha:
-            raise SystemExit(f"downloaded sha256 mismatch for {rel}: {digest} != {sha}")
-        print(f"verified: {rel} sha256={digest}", flush=True)
-    print(json.dumps({"ok": True}, sort_keys=True))
+        if verify and sha:
+            digest = sha256_file(path)
+            if digest != sha:
+                raise SystemExit(f"downloaded sha256 mismatch for {rel}: {digest} != {sha}")
+            print(f"verified: {rel} sha256={digest}", flush=True)
+        else:
+            print(f"verified exact bytes: {rel} size={size}", flush=True)
+    print(json.dumps({"ok": True, "mode": mode, "verify_sha256": verify}, sort_keys=True))
 
 
-def manifest(root, jobs_path, out_path, extra_json):
+def write_aria2_conf(path):
+    token = os.environ.get("HF_TOKEN") or os.environ.get("PLUGIN_HF_TOKEN") or ""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.chmod(tmp, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write("# Temporary aria2 configuration; mode 0600. Never logged or passed in argv.\n")
+        if token:
+            if any(ch.isspace() for ch in token):
+                raise SystemExit("HF_TOKEN must not contain whitespace")
+            f.write("header=Authorization: Bearer " + token + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def stage_dir_for(stage_root, idx, rel):
+    safe = rel.replace("/", "__").replace("\\", "__")
+    return os.path.join(stage_root, "downloads", f"{idx:02d}-{safe}")
+
+
+def staged_file_ok(path, size, sha, verify):
+    return file_ok(path, size, sha, verify)
+
+
+def finalize_staged(staged, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    os.replace(staged, dst)
+    fsync_dir(os.path.dirname(dst))
+    try:
+        os.remove(staged + ".aria2")
+    except OSError:
+        pass
+    try:
+        os.rmdir(os.path.dirname(staged))
+    except OSError:
+        pass
+
+
+def cleanup_bad_staged(staged):
+    for path in (staged, staged + ".aria2"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def aria2_download(repo, root, jobs_path, stage_root, verify_value=None):
+    verify = truthy(verify_value if verify_value is not None else os.environ.get("QWEN4_VERIFY_SHA256", "0"))
+    with open(jobs_path, encoding="utf-8") as f:
+        jobs = json.load(f)
+    total = sum(int(j["size"]) for j in jobs)
+    os.makedirs(os.path.join(stage_root, "logs"), exist_ok=True)
+    os.makedirs(os.path.join(stage_root, "downloads"), exist_ok=True)
+
+    queue = []
+    completed = []
+    for idx, job in enumerate(jobs):
+        rel, size, sha = job["rel"], int(job["size"]), job.get("sha256") or ""
+        dst = os.path.join(root, rel)
+        if file_ok(dst, size, sha, verify):
+            print(f"reusing complete local file: {rel}", flush=True)
+            completed.append(rel)
+            continue
+        if os.path.lexists(dst):
+            os.remove(dst)
+        sdir = stage_dir_for(stage_root, idx, rel)
+        staged = os.path.join(sdir, os.path.basename(rel))
+        if os.path.exists(staged) and os.path.getsize(staged) == size:
+            if staged_file_ok(staged, size, sha, verify):
+                finalize_staged(staged, dst)
+                print(f"recovered completed staged file: {rel}", flush=True)
+                completed.append(rel)
+                continue
+            cleanup_bad_staged(staged)
+        elif os.path.exists(staged) and os.path.getsize(staged) > size:
+            cleanup_bad_staged(staged)
+        queue.append({"idx": idx, "rel": rel, "size": size, "sha256": sha, "dst": dst, "sdir": sdir, "staged": staged})
+
+    if not queue:
+        print(json.dumps({"ok": True, "bytes": total, "verify_sha256": verify, "workers": 2, "downloaded": 0}, sort_keys=True), flush=True)
+        return 0
+
+    conf_path = os.path.join(stage_root, "aria2.conf")
+    write_aria2_conf(conf_path)
+    base_url = os.environ.get("QWEN4_HF_BASE_URL", "https://huggingface.co").rstrip("/")
+    max_parallel = 2
+    running = []
+    failures = []
+    started = 0
+
+    def start_one(item):
+        os.makedirs(item["sdir"], exist_ok=True)
+        quoted_rel = urllib.parse.quote(item["rel"], safe="/")
+        url = f"{base_url}/{repo}/resolve/main/{quoted_rel}?download=true"
+        log_path = os.path.join(stage_root, "logs", f"{item['idx']:02d}-" + os.path.basename(item["rel"]) + ".log")
+        cmd = [
+            "aria2c",
+            "--conf-path=" + conf_path,
+            "--dir=" + item["sdir"],
+            "--out=" + os.path.basename(item["rel"]),
+            "-x", "16",
+            "-s", "16",
+            "-k", "16M",
+            "--min-split-size=16M",
+            "--file-allocation=none",
+            "--continue=true",
+            "--auto-file-renaming=false",
+            "--allow-overwrite=true",
+            "--max-tries=5",
+            "--retry-wait=3",
+            "--connect-timeout=15",
+            "--timeout=60",
+            "--summary-interval=5",
+            url,
+        ]
+        try:
+            logf = open(log_path, "ab")
+            try:
+                proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
+            finally:
+                logf.close()
+        except Exception as exc:
+            return {"item": item, "proc": None, "start_error": str(exc), "log_path": log_path}
+        print(f"aria2c started ({len(running) + 1}/{max_parallel} parallel): {item['rel']}", flush=True)
+        return {"item": item, "proc": proc, "start_error": "", "log_path": log_path}
+
+    while queue or running:
+        while queue and len(running) < max_parallel:
+            item = queue.pop(0)
+            entry = start_one(item)
+            started += 1
+            if entry["proc"] is None:
+                failures.append({"rel": item["rel"], "error": "aria2c failed to start: " + entry["start_error"]})
+            else:
+                running.append(entry)
+        if not running:
+            break
+        time.sleep(0.2)
+        for entry in list(running):
+            proc = entry["proc"]
+            rc = proc.poll()
+            if rc is None:
+                continue
+            running.remove(entry)
+            item = entry["item"]
+            if staged_file_ok(item["staged"], item["size"], item["sha256"], verify):
+                try:
+                    finalize_staged(item["staged"], item["dst"])
+                    completed.append(item["rel"])
+                    print(f"downloaded and atomically installed: {item['rel']}", flush=True)
+                    continue
+                except Exception as exc:
+                    failures.append({"rel": item["rel"], "error": f"atomic install failed: {exc}"})
+                    continue
+            detail = f"aria2c exit {rc}; see {entry['log_path']}"
+            if os.path.exists(item["staged"]):
+                detail += f"; staged bytes {os.path.getsize(item['staged'])}/{item['size']}"
+            failures.append({"rel": item["rel"], "error": detail})
+
+    if failures:
+        print(json.dumps({"ok": False, "bytes": total, "verify_sha256": verify, "workers": max_parallel, "failures": failures}, sort_keys=True), flush=True)
+        return 1
+    print(json.dumps({"ok": True, "bytes": total, "verify_sha256": verify, "workers": max_parallel, "downloaded": started}, sort_keys=True), flush=True)
+    return 0
+
+
+def manifest(root, jobs_path, out_path, extra_json, verify_value=None):
     with open(jobs_path, encoding="utf-8") as f:
         jobs = json.load(f)
     files = {}
@@ -393,10 +682,13 @@ def manifest(root, jobs_path, out_path, extra_json):
                 files.update(old["files"])
         except Exception:
             pass
+    verify = truthy(verify_value if verify_value is not None else os.environ.get("QWEN4_VERIFY_SHA256", "0"))
     for job in jobs:
         rel = job["rel"]
         p = os.path.join(root, rel)
-        files[rel] = {"size": os.path.getsize(p), "sha256": sha256_file(p)}
+        expected_sha = job.get("sha256") or ""
+        digest = sha256_file(p) if verify or not expected_sha else expected_sha
+        files[rel] = {"size": os.path.getsize(p), "sha256": digest}
     extra = {}
     if extra_json and os.path.exists(extra_json):
         with open(extra_json, encoding="utf-8") as f:
@@ -454,11 +746,13 @@ def atomic_copy(src, dst, mode_text=""):
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "copy":
-        copy_jobs(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+        copy_jobs(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6] if len(sys.argv) > 6 else None)
     elif cmd == "download":
-        download(sys.argv[2], sys.argv[3], sys.argv[4])
+        download(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else None, sys.argv[6] if len(sys.argv) > 6 else "normal")
+    elif cmd == "hf-fast":
+        raise SystemExit(aria2_download(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6] if len(sys.argv) > 6 else None))
     elif cmd == "manifest":
-        manifest(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else "")
+        manifest(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else "", sys.argv[6] if len(sys.argv) > 6 else None)
     elif cmd == "atomic-copy":
         atomic_copy(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "")
     else:
@@ -605,7 +899,7 @@ copy_tree_verified() {
   fi
   write_cache_tool
   rm -f "$RUN_DIR/copy-progress.json"
-  python3 "$RUN_DIR/cache_tool.py" copy "$jobs_file" "$src_root" "$dst_root" "$RUN_DIR/copy-progress.json" \
+  python3 "$RUN_DIR/cache_tool.py" copy "$jobs_file" "$src_root" "$dst_root" "$RUN_DIR/copy-progress.json" "$VERIFY_SHA256" \
     >"$RUN_DIR/copy.log" 2>&1 &
   local pid=$!
   local t0=$(date +%s)
@@ -653,44 +947,230 @@ print(len(avail))
 PY
 }
 
-download_fresh() {
-  prepare_jobs_json
-  write_cache_tool
-  python3 -m pip install -q --disable-pip-version-check 'huggingface_hub>=0.30' >"$RUN_DIR/pip-hf.log" 2>&1 \
-    || fail "Failed to install huggingface_hub."
-  python3 "$RUN_DIR/cache_tool.py" download "$MODEL_REPO" "$LOCAL_ROOT" "$RUN_DIR/jobs.json" \
-    >"$RUN_DIR/download.log" 2>&1 &
-  local pid=$!
-  local t0=$(date +%s)
-  local total_mib
-  total_mib=$(python3 - "$RUN_DIR/jobs.json" <<'PY' 2>/dev/null || echo 45100
+jobs_total_mib() {
+  python3 - "$RUN_DIR/jobs.json" <<'PY' 2>/dev/null || echo 45100
 import json,sys
 print(sum(int(j['size']) for j in json.load(open(sys.argv[1])))//1024//1024)
 PY
-)
+}
+
+monitor_download_process() {
+  local pid="$1"
+  local label="$2"
+  local total_mib="$3"
+  local t0=$(date +%s)
+  local prev_t=$t0
+  local prev_mib=0
+  prev_mib=$(du -sm "$LOCAL_ROOT" 2>/dev/null | awk '{print $1}' || echo 0)
+  [ -n "$prev_mib" ] || prev_mib=0
   while kill -0 "$pid" 2>/dev/null; do
-    local elapsed=$(( $(date +%s) - t0 ))
+    local now=$(date +%s)
+    local elapsed=$((now - t0))
     local mib=0
     mib=$(du -sm "$LOCAL_ROOT" 2>/dev/null | awk '{print $1}' || echo 0)
     [ -n "$mib" ] || mib=0
-    local prog speed
-    prog=$(awk -v m="$mib" -v total="$total_mib" 'BEGIN{p=0.08+(m/total)*0.72; if(p>0.80) p=0.80; printf "%.2f",p}')
-    speed=$(awk -v m="$mib" -v e="$elapsed" 'BEGIN{printf "%.1f", m/(e+1)}')
-    write_status "running" "restore" "$prog" "Downloading model files steadily (single-stream, no hf_transfer): ${mib}/${total_mib} MiB, avg ${speed} MiB/s, ${elapsed}s"
-    sleep 10
+    local delta_t=$((now - prev_t))
+    local delta_mib=$((mib - prev_mib))
+    local rate pct prog
+    rate=$(awk -v dm="$delta_mib" -v dt="$delta_t" 'BEGIN{if(dt<=0)dt=1; r=dm/dt; if(r<0)r=0; printf "%.1f",r}')
+    pct=$(awk -v m="$mib" -v total="$total_mib" 'BEGIN{if(total<=0)total=1; p=100.0*m/total; if(p>100)p=100; printf "%.1f",p}')
+    prog=$(awk -v m="$mib" -v total="$total_mib" 'BEGIN{if(total<=0)total=1; p=0.08+(m/total)*0.72; if(p>0.80) p=0.80; printf "%.2f",p}')
+    write_status "running" "restore" "$prog" "$label: ${mib}/${total_mib} MiB (${pct}%, live ${rate} MiB/s, ${elapsed}s)"
+    prev_t=$now
+    prev_mib=$mib
+    sleep 5
   done
-  if ! wait "$pid"; then
-    tail -n 80 "$RUN_DIR/download.log" 2>/dev/null || true
-    fail "Model download failed. The downloader uses stable single-stream mode; see download.log."
-  fi
-  cat "$RUN_DIR/download.log" 2>/dev/null || true
+  local rc=0
+  wait "$pid" || rc=$?
+  return "$rc"
 }
+
+ensure_aria2() {
+  if command -v aria2c >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "[restore] Installing lightweight aria2 for multi-connection Hugging Face download..."
+  apt_update_once
+  apt-get install -y -qq aria2 >>"$RUN_DIR/apt.log" 2>&1 || return 1
+  command -v aria2c >/dev/null 2>&1
+}
+
+download_hf_fast() {
+  prepare_jobs_json
+  write_cache_tool
+  if ! ensure_aria2; then
+    echo "[restore] warning: aria2c is unavailable; multi-connection direct download cannot start." >&2
+    return 1
+  fi
+  mkdir -p "$LOCAL_ROOT/.hf-fast-stage"
+  rm -f "$RUN_DIR/hf-fast.log"
+  python3 "$RUN_DIR/cache_tool.py" hf-fast "$MODEL_REPO" "$LOCAL_ROOT" "$RUN_DIR/jobs.json" "$LOCAL_ROOT/.hf-fast-stage" "$VERIFY_SHA256" \
+    >"$RUN_DIR/hf-fast.log" 2>&1 &
+  local pid=$!
+  local total_mib
+  total_mib=$(jobs_total_mib)
+  if monitor_download_process "$pid" "Hugging Face multi-connection direct download" "$total_mib"; then
+    cat "$RUN_DIR/hf-fast.log" 2>/dev/null || true
+    if files_ready_in "$LOCAL_ROOT"; then
+      return 0
+    fi
+    return 1
+  fi
+  echo "[restore] warning: Hugging Face multi-connection direct download failed; trying the next fallback." >&2
+  cat "$RUN_DIR/hf-fast.log" 2>/dev/null || true
+  return 1
+}
+
+install_hf_hub() {
+  python3 -m pip install -q --disable-pip-version-check 'huggingface_hub>=0.30' >"$RUN_DIR/pip-hf.log" 2>&1
+}
+
+download_hf_hub_once() {
+  local mode="$1"
+  prepare_jobs_json
+  write_cache_tool
+  python3 "$RUN_DIR/cache_tool.py" download "$MODEL_REPO" "$LOCAL_ROOT" "$RUN_DIR/jobs.json" "$VERIFY_SHA256" "$mode" \
+    >"$RUN_DIR/download-$mode.log" 2>&1 &
+  local pid=$!
+  local total_mib
+  total_mib=$(jobs_total_mib)
+  if monitor_download_process "$pid" "Hugging Face hub download ($mode mode)" "$total_mib"; then
+    cat "$RUN_DIR/download-$mode.log" 2>/dev/null || true
+    return 0
+  fi
+  tail -n 80 "$RUN_DIR/download-$mode.log" 2>/dev/null || true
+  return 1
+}
+
+clear_incomplete_hf_fast_stage() {
+  if [ -d "$LOCAL_ROOT/.hf-fast-stage/downloads" ]; then
+    echo "[restore] Removing incomplete aria2 staging before fallback so the SSD does not store two partial copies."
+    rm -rf "$LOCAL_ROOT/.hf-fast-stage/downloads"
+  fi
+}
+
+download_hf_hub_fallback() {
+  clear_incomplete_hf_fast_stage
+  if ! install_hf_hub; then
+    echo "[restore] warning: failed to install huggingface_hub; see pip-hf.log." >&2
+    return 1
+  fi
+  echo "[restore] Trying huggingface_hub normal mode (accelerated backends are allowed)..."
+  if download_hf_hub_once "normal"; then
+    return 0
+  fi
+  echo "[restore] warning: normal huggingface_hub mode failed; falling back to stable single-stream mode." >&2
+  download_hf_hub_once "single"
+}
+
+copy_partial_drive_files() {
+  [ -n "$CACHE_DIR" ] || return 1
+  local partial_count
+  partial_count=$(copy_present_from_drive "$CACHE_DIR/models" "$LOCAL_ROOT" 2>/dev/null || echo 0)
+  if [[ "$partial_count" =~ ^[0-9]+$ ]] && [ "$partial_count" -gt 0 ]; then
+    echo "[restore] Drive cache is partial; copying $partial_count complete file(s) with 2 parallel workers, then downloading only missing files."
+    if copy_tree_verified "$CACHE_DIR/models" "$LOCAL_ROOT" "partial Drive cache to local SSD" "$RUN_DIR/partial-jobs.json"; then
+      return 0
+    fi
+    echo "[restore] warning: partial Drive cache copy failed; continuing with direct download of missing files." >&2
+  else
+    echo "[restore] No complete required files found in the Drive cache."
+  fi
+  return 1
+}
+
+save_drive_cache_after_drive_mode_download() {
+  [ -n "$CACHE_DIR" ] || return 0
+  write_status "running" "restore" "0.86" "Saving missing verified model files back to Google Drive (drive mode only)..."
+  echo "[restore] Saving missing model files back to Drive cache (drive mode only)..."
+  if copy_tree_verified "$LOCAL_ROOT" "$CACHE_DIR/models" "verified local files to the Drive cache"; then
+    write_drive_manifest "$CACHE_DIR" || echo "[restore] warning: Drive manifest generation failed; the local model is still usable." >&2
+  else
+    echo "[restore] warning: saving the model cache to Drive failed; continuing with the local copy." >&2
+  fi
+}
+
+acquire_model_files() {
+  write_status "running" "restore" "0.05" "Checking local SSD, Hugging Face and Google Drive model cache (model_source=$MODEL_SOURCE, verify_sha256=$VERIFY_SHA256)..."
+  mkdir -p "$LOCAL_ROOT"
+
+  if files_ready_in "$LOCAL_ROOT"; then
+    CACHE_MODE="local-reuse"
+    echo "[restore] Local model files already complete; reusing them."
+    write_status "running" "restore" "1.0" "Reusing complete local model files"
+    return 0
+  fi
+
+  if [ "$MODEL_SOURCE" = "hf-fast" ]; then
+    echo "[restore] model_source=hf-fast: trying Hugging Face aria2 multi-connection direct download first; Drive is reserved for binaries/key and emergency fallback."
+    write_status "running" "restore" "0.08" "Trying Hugging Face multi-connection direct download first..."
+    if download_hf_fast; then
+      CACHE_MODE="hf-fast-aria2"
+    else
+      clear_incomplete_hf_fast_stage
+      local recovered=0
+      if [ -n "$CACHE_DIR" ] && files_ready_in "$CACHE_DIR/models"; then
+        echo "[restore] Direct download failed; complete Drive cache found, recovering with 2 parallel copy workers."
+        if copy_tree_verified "$CACHE_DIR/models" "$LOCAL_ROOT" "Drive fallback cache to local SSD"; then
+          CACHE_MODE="drive-fallback-after-hf-fast"
+          recovered=1
+        else
+          echo "[restore] warning: Drive fallback copy failed; trying huggingface_hub fallback." >&2
+        fi
+      fi
+      if [ "$recovered" != "1" ]; then
+        CACHE_MODE="hf-hub-fallback-after-hf-fast"
+        download_hf_hub_fallback || return 1
+      fi
+    fi
+    files_ready_in "$LOCAL_ROOT" || return 1
+    echo "[restore] hf-fast mode ready; model files are intentionally not written back to Google Drive."
+    write_status "running" "restore" "1.0" "Model files ready via $CACHE_MODE; Drive writeback skipped"
+    return 0
+  fi
+
+  if [ -n "$CACHE_DIR" ] && files_ready_in "$CACHE_DIR/models"; then
+    CACHE_MODE="google-drive-cache"
+    echo "[restore] Complete Drive cache found; copying with 2 parallel workers..."
+    copy_tree_verified "$CACHE_DIR/models" "$LOCAL_ROOT" "Drive cache to local SSD" || return 1
+  else
+    local had_partial=0
+    if [ -n "$CACHE_DIR" ] && copy_partial_drive_files; then
+      had_partial=1
+    fi
+    write_status "running" "restore" "0.08" "Downloading missing GGUF files with the fast downloader..."
+    if download_hf_fast; then
+      if [ "$had_partial" = "1" ]; then
+        CACHE_MODE="partial-drive-cache+hf-fast"
+      elif [ -n "$CACHE_DIR" ]; then
+        CACHE_MODE="hf-fast-drive-incomplete"
+      else
+        CACHE_MODE="hf-fast-no-drive"
+      fi
+    else
+      clear_incomplete_hf_fast_stage
+      echo "[restore] warning: fast direct download failed in drive mode; trying huggingface_hub fallback." >&2
+      if [ "$had_partial" = "1" ]; then
+        CACHE_MODE="partial-drive-cache+hf-hub"
+      else
+        CACHE_MODE="hf-hub-fallback"
+      fi
+      download_hf_hub_fallback || return 1
+    fi
+    files_ready_in "$LOCAL_ROOT" || return 1
+    save_drive_cache_after_drive_mode_download
+  fi
+
+  files_ready_in "$LOCAL_ROOT" || return 1
+  write_status "running" "restore" "1.0" "Model files ready via $CACHE_MODE"
+}
+
 
 write_drive_manifest() {
   local cache_dir="$1"
   prepare_jobs_json
   write_cache_tool
-  python3 "$RUN_DIR/cache_tool.py" manifest "$cache_dir/models" "$RUN_DIR/jobs.json" "$cache_dir/manifest.json" \
+  python3 "$RUN_DIR/cache_tool.py" manifest "$cache_dir/models" "$RUN_DIR/jobs.json" "$cache_dir/manifest.json" "" "$VERIFY_SHA256" \
     >"$RUN_DIR/manifest.log" 2>&1
 }
 
@@ -763,48 +1243,8 @@ resolve_api_key
 write_status "running" "check" "1.0" "GPU $GPU_NAME (${GPU_MEM_MIB} MiB) verified; API key source: $API_KEY_SOURCE"
 
 # ---------- Stage 2: model files ----------
-write_status "running" "restore" "0.05" "Checking local SSD and Google Drive model cache..."
-mkdir -p "$LOCAL_ROOT"
-
-if files_ready_in "$LOCAL_ROOT"; then
-  CACHE_MODE="local-reuse"
-  echo "[restore] Local model files already complete; reusing them."
-  write_status "running" "restore" "1.0" "Reusing complete local model files"
-elif [ -n "$CACHE_DIR" ] && files_ready_in "$CACHE_DIR/models"; then
-  CACHE_MODE="google-drive-cache"
-  echo "[restore] Complete Drive cache found; copying with SHA-256 verification..."
-  copy_tree_verified "$CACHE_DIR/models" "$LOCAL_ROOT" "Drive cache to local SSD" \
-    || fail "Verified copy of the Drive model cache failed."
-  files_ready_in "$LOCAL_ROOT" || fail "Restored local model files are incomplete."
-  write_status "running" "restore" "1.0" "Model cache restored from Google Drive"
-else
-  CACHE_MODE="fresh-download"
-  if [ -n "$CACHE_DIR" ]; then
-    partial_count=$(copy_present_from_drive "$CACHE_DIR/models" "$LOCAL_ROOT" 2>/dev/null || echo 0)
-    if [[ "$partial_count" =~ ^[0-9]+$ ]] && [ "$partial_count" -gt 0 ]; then
-      echo "[restore] Drive cache is partial; copying $partial_count complete verified file(s), then downloading only the missing remainder."
-      if copy_tree_verified "$CACHE_DIR/models" "$LOCAL_ROOT" "partial Drive cache to local SSD" "$RUN_DIR/partial-jobs.json"; then
-        CACHE_MODE="partial-drive-cache+fresh-download"
-      else
-        echo "[restore] warning: partial Drive cache copy failed; continuing with a fresh download of missing files." >&2
-      fi
-    else
-      echo "[restore] No complete required files found in the Drive cache."
-    fi
-  fi
-  write_status "running" "restore" "0.08" "Downloading required missing GGUF files (complete local/Drive files are reused and hash-verified)..."
-  download_fresh
-  files_ready_in "$LOCAL_ROOT" || fail "Downloaded model files are incomplete."
-  if [ -n "$CACHE_DIR" ]; then
-    write_status "running" "restore" "0.86" "Saving verified model cache back to Google Drive..."
-    echo "[restore] Saving verified model files back to Drive cache..."
-    if copy_tree_verified "$LOCAL_ROOT" "$CACHE_DIR/models" "verified local files to the Drive cache"; then
-      write_drive_manifest "$CACHE_DIR" || echo "[restore] warning: Drive manifest generation failed; the verified local model is still usable." >&2
-    else
-      echo "[restore] warning: saving the model cache to Drive failed; continuing with the verified local copy." >&2
-    fi
-  fi
-  write_status "running" "restore" "1.0" "Model files downloaded and verified"
+if ! acquire_model_files; then
+  fail "Model files could not be acquired. Check hf-fast.log, download-normal.log, download-single.log, copy.log, network access, and Drive cache integrity."
 fi
 
 # ---------- Stage 3: llama-server binary ----------
@@ -1290,10 +1730,10 @@ open_verified_tunnel() {
 }
 
 build_outputs_json() {
-  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" <<'PY'
+  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$MODEL_SOURCE" "$VERIFY_SHA256" <<'PY'
 import json,sys
 (pub_api,pub_url,model,key_path,key_source,key_persisted,gpu,total,used,mem,cache,drive_connected,build_mode,cloudflared_source,
- quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps)=sys.argv[1:]
+ quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,model_source,verify_sha256)=sys.argv[1:]
 key=open(key_path, encoding="ascii").read()
 show_key = key_source != "user-input"
 nctx_i=int(float(nctx_total)); par_i=int(parallel); slot_i=int(float(nctx_slot))
@@ -1309,6 +1749,8 @@ print(json.dumps({
  "host_memory_used": mem,
  "drive_cache_connected": drive_connected == "1",
  "cache_source": cache,
+ "model_source": model_source,
+ "verify_sha256": verify_sha256 == "1",
  "binary_source": build_mode,
  "compile_skipped": build_mode != "source-compile",
  "cloudflared_source": cloudflared_source,

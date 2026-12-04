@@ -1,6 +1,6 @@
 api = 1
 id = "qwen4-35b-a3b"
-version = "0.4.0"
+version = "0.4.1"
 needs = ["hf_token", "drive"]
 
 [name]
@@ -25,8 +25,32 @@ default = "Qwen4-35B-A3B-Cache"
 en = "Google Drive cache folder"
 zh-CN = "Google 云端硬盘缓存文件夹"
 [inputs.help]
-en = "Folder under MyDrive containing the model files, Engram table, mmproj, llama-server-l4-sm89.tar.zst, cloudflared and the reusable .api_key. Turn on Connect Google Drive below to restore directly in ~1 min (skips HF download and compile)."
-zh-CN = "MyDrive 下存放模型、Engram 表、mmproj、llama-server-l4-sm89.tar.zst、cloudflared 与可复用 .api_key 的文件夹。请打开下方的「连接 Google 云端硬盘」开关，即可直接复用缓存（约 1~2 分钟启动，跳过下载与编译）。"
+en = "Folder under MyDrive containing the model files, Engram table, mmproj, llama-server-l4-sm89.tar.zst, cloudflared and the reusable .api_key. Connect Google Drive to skip compilation, reuse cloudflared and the fixed key in seconds, and provide an emergency model fallback; choose model_source=drive if you prefer Drive as the primary model source."
+zh-CN = "MyDrive 下存放模型、Engram 表、mmproj、llama-server-l4-sm89.tar.zst、cloudflared 与可复用 .api_key 的文件夹。连接云盘后可跳过编译、秒级复用 cloudflared 和固定密钥，并作为模型直拉失败时的应急恢复；若希望优先从云盘拷贝模型，请选择 model_source=drive。"
+
+[[inputs]]
+id = "model_source"
+type = "select"
+options = ["hf-fast", "drive"]
+default = "hf-fast"
+[inputs.label]
+en = "Model loading method"
+zh-CN = "模型加载方式"
+[inputs.help]
+en = "hf-fast (default, fastest): the precompiled llama-server, cloudflared and persistent .api_key are still read from Google Drive in seconds, but the 40 GB model files are pulled directly from Hugging Face with aria2 using 2 parallel files x 16 connections. If direct download fails and a complete Drive cache exists, it automatically falls back to a 2-worker Drive restore. The 40 GB model files are never written back to Drive in this mode. drive: prefer copying model files from the Drive cache to local SSD, also with 2 parallel workers."
+zh-CN = "hf-fast（默认最快）：预编译 llama-server、cloudflared 和持久化 .api_key 仍从云盘秒读（跳过编译并固定密钥），40 GB 模型改由 Hugging Face 通过 aria2 以 2 个文件并发 x 16 连接直拉；若直拉失败且云盘缓存完整，会自动降级为 2 路并发云盘恢复。此模式绝不把 40 GB 模型回写进云盘。drive：优先把云盘缓存模型拷贝到本地 SSD，同样使用 2 路并发。"
+
+[[inputs]]
+id = "verify_sha256"
+type = "bool"
+required = false
+default = false
+[inputs.label]
+en = "Full SHA-256 verification"
+zh-CN = "完整 SHA-256 校验"
+[inputs.help]
+en = "Off by default: downloads and copies verify exact byte counts (MODEL_SIZE, ENGRAM_Q8_SIZE and MMPROJ_SIZE), which is reliable over HTTPS/TLS and saves about 1.5-2 minutes of local CPU hashing for 40 GB. Turn on only when you want full byte-by-byte SHA-256 verification."
+zh-CN = "默认关闭：下载和拷贝后校验精确字节数（MODEL_SIZE、ENGRAM_Q8_SIZE、MMPROJ_SIZE）；HTTPS/TLS 传输下已经足够可靠，可省去 40 GB 本地 CPU 计算 SHA-256 的约 1.5~2 分钟。只有需要逐字节完整 SHA-256 校验时才打开。"
 
 [[inputs]]
 id = "quant"
