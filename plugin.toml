@@ -1,0 +1,147 @@
+api = 1
+id = "qwen4-35b-a3b"
+version = "0.1.0"
+needs = ["hf_token"]
+
+[name]
+en = "Qwen4-35B-A3B 256K (L4 + Drive cache)"
+zh-CN = "Qwen4-35B-A3B 256K（L4 + 云盘缓存）"
+
+[description]
+en = "Run unsloth/Qwen4-35B-A3B-GGUF on a Colab L4 with a 256K context, Q8 KV cache, CPU-offloaded MoE experts, Engram table offload, optional MTP speculative decoding and optional vision. Reuses a Google Drive cache when one is already mounted; otherwise downloads steadily and builds llama.cpp once."
+zh-CN = "在 Colab L4 上运行 unsloth/Qwen4-35B-A3B-GGUF：256K 上下文、Q8 KV、MoE 专家主机内存卸载、Engram 查表层卸载、可选 MTP 投机解码与可选视觉。若运行时已挂载 Google 云端硬盘则自动复用缓存；否则稳定下载并编译一次 llama.cpp。"
+
+[provision]
+accelerator = "L4"
+min_vram_mib = 22000
+high_mem = false
+
+[[inputs]]
+id = "cache_dir"
+type = "text"
+required = false
+default = "Qwen4-35B-A3B-Cache"
+[inputs.label]
+en = "Google Drive cache folder"
+zh-CN = "Google 云端硬盘缓存文件夹"
+[inputs.help]
+en = "Folder under MyDrive containing the model files, Engram table, mmproj and llama-server-l4-sm89.tar.zst. This plugin does not request Drive by itself; use the companion notebook or connect Drive before deployment."
+zh-CN = "MyDrive 下存放模型、Engram 表、mmproj 与 llama-server-l4-sm89.tar.zst 的文件夹。本插件不主动申请云端硬盘权限；请先用配套笔记本建缓存，或在已挂载云盘的运行时中部署。"
+
+[[inputs]]
+id = "context_size"
+type = "number"
+default = 262144
+min = 8192
+max = 1048576
+[inputs.label]
+en = "Context size"
+zh-CN = "上下文长度"
+[inputs.help]
+en = "Default is the validated Plan-2 target: 262144 tokens (256K)."
+zh-CN = "默认是方案二目标：262144 tokens（256K）。"
+
+[[inputs]]
+id = "moe_cache_mib"
+type = "number"
+default = 14000
+min = 0
+max = 20000
+[inputs.label]
+en = "MoE expert GPU cache (MiB)"
+zh-CN = "MoE 专家显存缓存（MiB）"
+[inputs.help]
+en = "VRAM cache for CPU-offloaded MoE experts. The default is a conservative initial value and is meant to be calibrated on a real L4."
+zh-CN = "主机内存中 MoE 专家在显存里的热缓存。默认值是先保守设定的初始值，应以真机 L4 实测值为准。"
+
+[[inputs]]
+id = "engram_quant"
+type = "select"
+options = ["Q8_0", "IQ4_NL"]
+default = "Q8_0"
+[inputs.label]
+en = "Engram table quantisation"
+zh-CN = "Engram 查表层量化"
+[inputs.help]
+en = "Q8_0 is higher quality and uses about 20.3 GiB of host memory or lazy mmap; IQ4_NL is smaller at about 10.7 GiB."
+zh-CN = "Q8_0 质量更高，约 20.3 GiB（可 lazy mmap 按需读取）；IQ4_NL 更小，约 10.7 GiB。"
+
+[[inputs]]
+id = "enable_mtp"
+type = "bool"
+required = false
+default = true
+[inputs.label]
+en = "Enable MTP speculative decoding"
+zh-CN = "启用 MTP 投机解码"
+[inputs.help]
+en = "Uses the MTP head built into the GGUF with --spec-type draft-mtp."
+zh-CN = "使用 GGUF 内置 MTP 头，以 --spec-type draft-mtp 加速解码。"
+
+[[inputs]]
+id = "enable_vision"
+type = "bool"
+required = false
+default = true
+[inputs.label]
+en = "Enable vision encoder"
+zh-CN = "启用视觉编码器"
+[inputs.help]
+en = "Loads mmproj-BF16.gguf for image inputs. Turn off to save a little VRAM."
+zh-CN = "加载 mmproj-BF16.gguf 以支持图片输入；关闭可略省显存。"
+
+[[inputs]]
+id = "api_port"
+type = "number"
+default = 8000
+min = 1024
+max = 65535
+[inputs.label]
+en = "Server port on the VM"
+zh-CN = "VM 服务端口"
+[inputs.help]
+en = "llama-server listens here. Do not use 8080."
+zh-CN = "llama-server 监听端口；不要使用 8080。"
+
+[run]
+script = "worker.sh"
+
+[[stages]]
+id = "check"
+[stages.label]
+en = "Check GPU, cache and tools"
+zh-CN = "检查 GPU、缓存与工具"
+
+[[stages]]
+id = "restore"
+[stages.label]
+en = "Restore or download model files"
+zh-CN = "恢复或下载模型文件"
+
+[[stages]]
+id = "build"
+[stages.label]
+en = "Restore or build llama-server"
+zh-CN = "恢复或编译 llama-server"
+
+[[stages]]
+id = "backend"
+[stages.label]
+en = "Start Qwen4 with 256K context"
+zh-CN = "以 256K 上下文启动 Qwen4"
+
+[[stages]]
+id = "warmup"
+[stages.label]
+en = "Warm up and verify the API"
+zh-CN = "预热并验证 API"
+
+[[endpoints]]
+id = "api"
+port_input = "api_port"
+path = "/v1"
+health = "/health"
+kind = "openai"
+[endpoints.label]
+en = "OpenAI-compatible API and web chat"
+zh-CN = "OpenAI 兼容 API 与网页聊天"
