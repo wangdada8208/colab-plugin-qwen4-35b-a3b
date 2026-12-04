@@ -24,6 +24,11 @@ case "$CACHE_SUBDIR" in
 esac
 
 CONTEXT_SIZE="${PLUGIN_INPUT_CONTEXT_SIZE:-262144}"
+PARALLEL="${PLUGIN_INPUT_PARALLEL:-1}"
+case "$PARALLEL" in
+  1|2|3|4) ;;
+  *) echo "parallel must be 1, 2, 3, or 4 (got: $PARALLEL)"; exit 2 ;;
+esac
 QUANT="${PLUGIN_INPUT_QUANT:-UD-IQ4_XS}"
 MOE_MODE="${PLUGIN_INPUT_MOE_MODE:-auto}"
 N_CPU_MOE="${PLUGIN_INPUT_N_CPU_MOE:-3}"
@@ -712,7 +717,7 @@ start_once() {
     --port "$API_PORT"
     --alias "$ALIAS"
     -c "$CONTEXT_SIZE"
-    -np 1
+    -np "$PARALLEL"
     -ngl 999
     -ctk q8_0
     -ctv q8_0
@@ -972,9 +977,11 @@ then
 fi
 
 PUBLIC_API_BASE="${PUBLIC_URL}/v1"
-OUTPUTS_JSON=$(python3 - "$PUBLIC_API_BASE" "$PUBLIC_URL" "$MODEL_ID" "$API_KEY" "$API_KEY_GENERATED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$QUANT" "$NCTX" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" <<'PY'
+OUTPUTS_JSON=$(python3 - "$PUBLIC_API_BASE" "$PUBLIC_URL" "$MODEL_ID" "$API_KEY" "$API_KEY_GENERATED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$QUANT" "$NCTX" "$PARALLEL" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" <<'PY'
 import json,sys
-pub_api,pub_url,model,api_key,api_key_generated,gpu,total,used,mem,cache,quant,nctx,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps=sys.argv[1:]
+pub_api,pub_url,model,api_key,api_key_generated,gpu,total,used,mem,cache,quant,nctx,parallel,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps=sys.argv[1:]
+nctx_i = int(float(nctx))
+par_i = int(parallel)
 print(json.dumps({
  "public_api_base": pub_api,
  "public_web_ui": pub_url,
@@ -985,7 +992,9 @@ print(json.dumps({
  "host_memory_used": mem,
  "cache_source": cache,
  "quant": quant,
- "n_ctx": int(float(nctx)),
+ "n_ctx_total": nctx_i,
+ "parallel": par_i,
+ "per_slot_ctx": nctx_i // max(1, par_i),
  "moe_mode": moe_mode,
  "n_cpu_moe": int(n_cpu_moe),
  "moe_cache_mib": int(moe),
@@ -996,7 +1005,7 @@ print(json.dumps({
 }, ensure_ascii=False))
 PY
 )
-write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($QUANT) ready: ${PUBLIC_API_BASE} (${TPS} tok/s, ctx ${NCTX})" "$OUTPUTS_JSON"
+write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($QUANT) ready: ${PUBLIC_API_BASE} (${TPS} tok/s, ctx ${NCTX}, np=${PARALLEL})" "$OUTPUTS_JSON"
 echo "[ready] Public OpenAI API Base: $PUBLIC_API_BASE"
 echo "[ready] Public Web Chat UI:     $PUBLIC_URL"
 echo "[ready] Model ID:               $MODEL_ID"

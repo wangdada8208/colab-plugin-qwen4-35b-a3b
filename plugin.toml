@@ -1,6 +1,6 @@
 api = 1
 id = "qwen4-35b-a3b"
-version = "0.3.0"
+version = "0.3.1"
 needs = ["hf_token"]
 
 [name]
@@ -48,10 +48,22 @@ min = 8192
 max = 1048576
 [inputs.label]
 en = "Context size"
-zh-CN = "上下文长度"
+zh-CN = "总上下文长度"
 [inputs.help]
-en = "Default is the validated Plan-2 target: 262144 tokens (256K)."
-zh-CN = "默认是方案二目标：262144 tokens（256K）。"
+en = "Default is the validated Plan-2 target: 262144 tokens (256K), shared across parallel slots."
+zh-CN = "默认 262144 tokens（256K），按并发槽位数均分给每路独立 KV 缓存。"
+
+[[inputs]]
+id = "parallel"
+type = "select"
+options = ["1", "2", "4"]
+default = "1"
+[inputs.label]
+en = "Parallel slots (-np)"
+zh-CN = "并发槽位数（-np）"
+[inputs.help]
+en = "1 = single Agent gets full 256K at ~51 tok/s; 2 = two Agents each keep an independent 128K KV cache (~30 tok/s each, avoids thrashing); 4 = four 64K slots."
+zh-CN = "1 = 单 Agent 独占 256K（最快 ~51 tok/s）；2 = 双 Agent 各自保独立 128K KV 缓存防互相冲刷（每路 ~30 tok/s）；4 = 四路各 64K。"
 
 [[inputs]]
 id = "moe_mode"
