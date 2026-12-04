@@ -1,15 +1,15 @@
 api = 1
 id = "qwen4-35b-a3b"
-version = "0.4.2"
+version = "0.5.0"
 needs = ["hf_token", "drive"]
 
 [name]
-en = "Qwen4-35B-A3B 256K (L4 + Drive cache)"
-zh-CN = "Qwen4-35B-A3B 256K（L4 + 云盘缓存）"
+en = "Qwen4-35B-A3B 128K Full-GPU (L4, up to 256K)"
+zh-CN = "Qwen4-35B-A3B 128K 全层显存（L4 + 云盘缓存，最高 256K）"
 
 [description]
-en = "Run unsloth/Qwen4-35B-A3B-GGUF on a Colab L4 with a 256K context, Q8 KV cache, partial-layer GPU MoE residency (-ncmoe) or dynamic -cmoe GPU cache, Engram table offload, optional vision and optional MTP. Defaults to the Route-B validated UD-IQ4_XS setup (51.2 tok/s generation, 1153 tok/s prefill)."
-zh-CN = "在 Colab L4 上运行 unsloth/Qwen4-35B-A3B-GGUF：256K 上下文、Q8 KV、分层驻留（-ncmoe）或动态 MoE 显存缓存（-cmoe）、Engram 查表层卸载、可选视觉与可选 MTP。默认采用路线 B 实测最快的 UD-IQ4_XS 配置（生成 51.2 tok/s、预填充 1153 tok/s）。"
+en = "Run unsloth/Qwen4-35B-A3B-GGUF on a Colab L4: defaults to 128K context with all 40/40 MoE layers pinned in L4 VRAM (zero CPU MoE offload, fastest prefill and decode), switchable up to 256K (-ncmoe 3 + 512 MiB cache). Includes Q8 KV cache, Engram offload with automatic background OS page-cache prewarm, Colab ~20m idle-reclaim keepalive, optional vision and optional MTP."
+zh-CN = "在 Colab L4 上运行 unsloth/Qwen4-35B-A3B-GGUF：默认 128K 上下文自动将全部 40/40 层 MoE 驻留 L4 显存（零 CPU 卸载、预填充与生成最快），最高可调至 256K（-ncmoe 3 + 512 MiB 缓存）。内置 Q8 KV 缓存、Engram 后台页缓存预热、Colab 防 20 分钟掉线保活、可选视觉与可选 MTP。"
 
 [provision]
 accelerator = "L4"
@@ -61,21 +61,21 @@ default = "UD-IQ4_XS"
 en = "Model quantisation"
 zh-CN = "主模型量化精度"
 [inputs.help]
-en = "UD-IQ4_XS (19.11 GiB) fits 37/40 layers in L4 VRAM and reaches 51.2 tok/s; UD-Q4_K_XL (23.02 GiB) is higher precision at ~25.5 tok/s."
-zh-CN = "UD-IQ4_XS（19.11 GiB）可将 37/40 层驻留 L4 显存并达到 51.2 tok/s；UD-Q4_K_XL（23.02 GiB）为更高精度档（约 25.5 tok/s）。"
+en = "UD-IQ4_XS (19.11 GiB) puts all 40/40 layers in L4 VRAM at the default 128K context (or 37/40 layers at 256K with 51.2 tok/s); UD-Q4_K_XL (23.02 GiB) is higher precision at ~25.5 tok/s."
+zh-CN = "UD-IQ4_XS（19.11 GiB）在默认 128K 下可将全部 40/40 层驻留 L4 显存（256K 下驻留 37/40 层，51.2 tok/s）；UD-Q4_K_XL（23.02 GiB）为更高精度档（约 25.5 tok/s）。"
 
 [[inputs]]
 id = "context_size"
 type = "number"
-default = 262144
+default = 131072
 min = 8192
 max = 1048576
 [inputs.label]
 en = "Context size"
 zh-CN = "总上下文长度"
 [inputs.help]
-en = "Default is the validated Plan-2 target: 262144 tokens (256K), shared across parallel slots."
-zh-CN = "默认 262144 tokens（256K），按并发槽位数均分给每路独立 KV 缓存。"
+en = "Defaults to 131072 tokens (128K), which fits all 40/40 MoE layers in L4 VRAM (no -ncmoe offload, fastest). Set to 262144 (256K) to switch back to 256K with -ncmoe 3 + 512 MiB cache; shared across parallel slots."
+zh-CN = "默认 131072 tokens（128K），自动全 40/40 层进 L4 显存、零 CPU 卸载最快；也可手动调到 262144 切回 256K + -ncmoe 3。按并发槽位数均分给每路独立 KV 缓存。"
 
 [[inputs]]
 id = "parallel"
@@ -86,8 +86,8 @@ default = "1"
 en = "Parallel slots (-np)"
 zh-CN = "并发槽位数（-np）"
 [inputs.help]
-en = "1 = single Agent gets full 256K at ~51 tok/s; 2 = two Agents each keep an independent 128K KV cache (~30 tok/s each, avoids thrashing); 4 = four 64K slots."
-zh-CN = "1 = 单 Agent 独占 256K（最快 ~51 tok/s）；2 = 双 Agent 各自保独立 128K KV 缓存防互相冲刷（每路 ~30 tok/s）；4 = 四路各 64K。"
+en = "1 = single Agent gets the full configured context (128K full-GPU default, or 256K); 2 = two Agents split the context into two independent KV caches (avoids thrashing); 4 = four independent slots."
+zh-CN = "1 = 单 Agent 独占全部上下文（默认 128K 全层显存，最高可设 256K）；2 = 双 Agent 各自保独立 KV 缓存防互相冲刷；4 = 四路并发槽位。"
 
 [[inputs]]
 id = "moe_mode"
@@ -98,8 +98,8 @@ default = "auto"
 en = "MoE offload strategy"
 zh-CN = "MoE 卸载策略"
 [inputs.help]
-en = "auto picks the fastest L4-validated profile for your quant/vision/MTP toggles (-ncmoe 3 + 512 MiB cache for UD-IQ4_XS text; -ncmoe 5 for vision; -cmoe 13000 for UD-Q4_K_XL). Choose ncmoe or cmoe to override manually."
-zh-CN = "auto 按所选量化/视觉/MTP 开关自动匹配实测最优方案（UD-IQ4_XS 纯文本用 -ncmoe 3 + 512 MiB 缓存；开视觉用 -ncmoe 5；UD-Q4_K_XL 用 -cmoe 13000）。可选 ncmoe 或 cmoe 手动指定。"
+en = "auto picks the fastest L4-validated profile: at <= 128K with UD-IQ4_XS text it pins all 40/40 layers in VRAM (no -ncmoe/-cmoe offload), or -ncmoe 2 for vision; at 256K it uses -ncmoe 3 + 512 MiB cache (text) or -ncmoe 5 (vision); UD-Q4_K_XL uses -cmoe 13000. Choose ncmoe or cmoe to override manually."
+zh-CN = "auto 按上下文与开关自动匹配实测最优方案：UD-IQ4_XS 在 <= 128K 纯文本自动全 40 层进显存（零卸载），开视觉用 -ncmoe 2；256K 自动切回 -ncmoe 3 + 512 MiB 缓存（视觉用 -ncmoe 5）；UD-Q4_K_XL 用 -cmoe 13000。可选 ncmoe 或 cmoe 手动指定。"
 
 [[inputs]]
 id = "n_cpu_moe"
@@ -111,8 +111,8 @@ max = 40
 en = "CPU MoE layer count (-ncmoe, manual mode)"
 zh-CN = "CPU MoE 层数（-ncmoe，手动模式）"
 [inputs.help]
-en = "Used when moe_mode=ncmoe. Keeps the first N layers' MoE experts on CPU and pins all remaining layers statically in L4 VRAM."
-zh-CN = "当 moe_mode=ncmoe 时生效：仅将前 N 层 MoE 专家留在 CPU，其余层全量静态驻留 L4 显存。"
+en = "Used when moe_mode=ncmoe. 0 pins all 40/40 layers in L4 VRAM (no -ncmoe flag passed); N > 0 keeps the first N layers' MoE experts on CPU and pins the rest in L4 VRAM."
+zh-CN = "当 moe_mode=ncmoe 时生效：设为 0 则全部 40/40 层驻留 L4 显存（不传卸载参数）；N > 0 时将前 N 层 MoE 专家留在 CPU，其余层全量静态驻留 L4 显存。"
 
 [[inputs]]
 id = "moe_cache_mib"
@@ -124,8 +124,8 @@ max = 20000
 en = "MoE expert GPU cache (MiB)"
 zh-CN = "MoE 专家显存热缓存（MiB）"
 [inputs.help]
-en = "In auto mode, Route-B defaults to 512 MiB on top of -ncmoe 3 for UD-IQ4_XS text (or 13000 MiB for UD-Q4_K_XL -cmoe). In manual ncmoe/cmoe mode, this exact value is used."
-zh-CN = "auto 模式下为 UD-IQ4_XS 纯文本（-ncmoe 3）额外分配 512 MiB 专家热缓存（UD-Q4_K_XL -cmoe 模式用 13000 MiB）。手动 ncmoe/cmoe 模式按此值执行。"
+en = "In auto mode, 128K full-GPU needs 0 cache; 256K UD-IQ4_XS text uses 512 MiB on top of -ncmoe 3 (or 13000 MiB for UD-Q4_K_XL -cmoe). In manual ncmoe/cmoe mode, this exact value is used (ignored when n_cpu_moe=0)."
+zh-CN = "auto 模式下 128K 全层进显存无需热缓存；256K UD-IQ4_XS 纯文本（-ncmoe 3）分配 512 MiB 专家热缓存（UD-Q4_K_XL -cmoe 模式用 13000 MiB）。手动模式按此值执行（n_cpu_moe=0 时自动忽略）。"
 
 [[inputs]]
 id = "engram_quant"
@@ -148,8 +148,8 @@ default = false
 en = "Enable vision encoder"
 zh-CN = "启用视觉编码器"
 [inputs.help]
-en = "Loads mmproj-BF16.gguf for image inputs. Off by default for peak 51.2 tok/s text speed; when enabled with UD-IQ4_XS, auto mode runs -ncmoe 5 at 49.3 tok/s."
-zh-CN = "加载 mmproj-BF16.gguf 以支持图片输入。默认关闭以获得 51.2 tok/s 最快纯文本速度；开启后在 UD-IQ4_XS 下自动使用 -ncmoe 5（实测 49.3 tok/s）。"
+en = "Loads mmproj-BF16.gguf for image inputs. Off by default for 40/40 full-GPU text speed at 128K (or 51.2 tok/s at 256K); when enabled with UD-IQ4_XS, auto mode tries -ncmoe 2 at <= 128K (or -ncmoe 5 at 256K)."
+zh-CN = "加载 mmproj-BF16.gguf 以支持图片输入。默认关闭以获得 128K 全 40 层显存最快速度（256K 下为 51.2 tok/s）；开启后在 UD-IQ4_XS 下 <= 128K 自动尝试 -ncmoe 2（256K 用 -ncmoe 5）。"
 
 [[inputs]]
 id = "enable_mtp"
@@ -198,8 +198,8 @@ zh-CN = "恢复或编译 llama-server"
 [[stages]]
 id = "backend"
 [stages.label]
-en = "Start Qwen4 with 256K context"
-zh-CN = "以 256K 上下文启动 Qwen4"
+en = "Start Qwen4 (128K default, up to 256K)"
+zh-CN = "启动 Qwen4（默认 128K 全层显存，最高 256K）"
 
 [[stages]]
 id = "warmup"

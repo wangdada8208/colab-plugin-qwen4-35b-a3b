@@ -2,7 +2,7 @@
 # Colab Playground worker for unsloth/Qwen4-35B-A3B-GGUF on an L4 runtime.
 set -euo pipefail
 
-QWEN4_RUN_VERSION="0.4.2"
+QWEN4_RUN_VERSION="0.5.0"
 RUN_DIR="${PLUGIN_RUN_DIR:-/tmp/qwen4-plugin-run}"
 STATUS_FILE="${PLUGIN_STATUS_FILE:-$RUN_DIR/status.json}"
 HEARTBEAT_FILE="${PLUGIN_HEARTBEAT:-$RUN_DIR/heartbeat}"
@@ -25,7 +25,7 @@ case "$MODEL_SOURCE" in
 esac
 VERIFY_SHA256_IN="${PLUGIN_INPUT_VERIFY_SHA256:-0}"
 
-CONTEXT_SIZE="${PLUGIN_INPUT_CONTEXT_SIZE:-262144}"
+CONTEXT_SIZE="${PLUGIN_INPUT_CONTEXT_SIZE:-131072}"
 PARALLEL="${PLUGIN_INPUT_PARALLEL:-1}"
 case "$PARALLEL" in
   1|2|4) ;;
@@ -93,6 +93,7 @@ API_KEY_PERSISTED=0
 HB_PID=""
 SERVER_PID=""
 TUNNEL_PID=""
+PREWARM_PID=""
 TUNNEL_LOG="$RUN_DIR/cloudflared.log"
 PUBLIC_URL=""
 PUBLIC_API_BASE=""
@@ -119,6 +120,11 @@ TUNNEL_SELF_VERIFIED=0
 FINAL_MOE_MODE="$MOE_MODE"
 FINAL_N_CPU_MOE="$N_CPU_MOE"
 FINAL_MOE_CACHE_MIB="$MOE_CACHE_MIB"
+ENGRAM_PREWARM_STATUS="not-started"
+PROC_MEMINFO_PATH="${PROC_MEMINFO_PATH:-/proc/meminfo}"
+COLAB_JUPYTER_KEEPALIVE_URL="${COLAB_JUPYTER_KEEPALIVE_URL:-http://127.0.0.1:8080/api/sessions}"
+JUPYTER_KEEPALIVE_INTERVAL="${JUPYTER_KEEPALIVE_INTERVAL:-45}"
+LAST_JUPYTER_KEEPALIVE=0
 
 write_status() {
   local state="$1"
@@ -189,6 +195,11 @@ cleanup() {
   fi
   STOPPING=1
   stop_heartbeat_loop
+  if [ -n "${PREWARM_PID:-}" ] && kill -0 "$PREWARM_PID" 2>/dev/null; then
+    kill "$PREWARM_PID" 2>/dev/null || true
+    wait "$PREWARM_PID" 2>/dev/null || true
+  fi
+  PREWARM_PID=""
   if [ -n "${TUNNEL_PID:-}" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
     kill "$TUNNEL_PID" 2>/dev/null || true
     wait "$TUNNEL_PID" 2>/dev/null || true
@@ -209,10 +220,12 @@ on_signal() {
   cleanup
   exit 0
 }
-trap on_signal SIGTERM SIGINT
-trap cleanup EXIT
+if [ "${QWEN4_SOURCE_ONLY:-0}" != "1" ]; then
+  trap on_signal SIGTERM SIGINT
+  trap cleanup EXIT
 
-start_heartbeat_loop
+  start_heartbeat_loop
+fi
 
 expected_size_for() {
   case "$1" in
@@ -1200,6 +1213,24 @@ install_build_packages() {
     || fail "Failed to install build packages; see apt.log."
 }
 
+extract_archive() {
+  local archive="$1"
+  rm -rf "$LLAMA_BIN_DIR.tmp"
+  mkdir -p "$LLAMA_BIN_DIR.tmp"
+  tar -I 'zstd -T0 -d -c' -xf "$archive" -C "$LLAMA_BIN_DIR.tmp" --strip-components=1
+  rm -rf "$LLAMA_BIN_DIR"
+  mv "$LLAMA_BIN_DIR.tmp" "$LLAMA_BIN_DIR"
+}
+
+verify_binary() {
+  [ -x "$LLAMA_SERVER" ] || return 1
+  local envspec="LD_LIBRARY_PATH=$LLAMA_BIN_DIR/lib:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
+  env "$envspec" "$LLAMA_SERVER" --version >>"$RUN_DIR/llama-version.log" 2>&1 || return 1
+  env "$envspec" "$LLAMA_SERVER" --list-devices >"$RUN_DIR/devices.log" 2>&1 || return 1
+  grep -q 'CUDA' "$RUN_DIR/devices.log"
+}
+
+if [ "${QWEN4_SOURCE_ONLY:-0}" != "1" ]; then
 # ---------- Stage 1: checks ----------
 write_status "running" "check" "0.1" "Checking GPU, port and runtime tools..."
 if [ "$API_PORT" = "8080" ]; then
@@ -1259,23 +1290,6 @@ ARCHIVE_PATH=""
 if [ -n "$CACHE_DIR" ] && [ -s "$CACHE_DIR/$ARCHIVE_NAME" ]; then
   ARCHIVE_PATH="$CACHE_DIR/$ARCHIVE_NAME"
 fi
-
-extract_archive() {
-  local archive="$1"
-  rm -rf "$LLAMA_BIN_DIR.tmp"
-  mkdir -p "$LLAMA_BIN_DIR.tmp"
-  tar -I 'zstd -T0 -d -c' -xf "$archive" -C "$LLAMA_BIN_DIR.tmp" --strip-components=1
-  rm -rf "$LLAMA_BIN_DIR"
-  mv "$LLAMA_BIN_DIR.tmp" "$LLAMA_BIN_DIR"
-}
-
-verify_binary() {
-  [ -x "$LLAMA_SERVER" ] || return 1
-  local envspec="LD_LIBRARY_PATH=$LLAMA_BIN_DIR/lib:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
-  env "$envspec" "$LLAMA_SERVER" --version >>"$RUN_DIR/llama-version.log" 2>&1 || return 1
-  env "$envspec" "$LLAMA_SERVER" --list-devices >"$RUN_DIR/devices.log" 2>&1 || return 1
-  grep -q 'CUDA' "$RUN_DIR/devices.log"
-}
 
 if verify_binary; then
   BUILD_MODE="local-reuse"
@@ -1361,6 +1375,7 @@ PY
   echo "[build] Compiled llama.cpp commit $COMMIT for sm_89."
   write_status "running" "build" "1.0" "sm_89 llama-server compiled and cached"
 fi
+fi # end QWEN4_SOURCE_ONLY Stage 1-3
 
 # ---------- Stage 4: start llama-server ----------
 health_ok() {
@@ -1418,7 +1433,7 @@ start_once() {
   )
   if [ "$mode" = "cmoe" ]; then
     args+=(-cmoe --moe-cache-mib "$cache_mib" --moe-cache-cpu-share 0.0)
-  else
+  elif [ "$n_cpu" -gt 0 ]; then
     args+=(-ncmoe "$n_cpu")
     if [ "$cache_mib" -gt 0 ]; then
       args+=(--moe-cache-mib "$cache_mib" --moe-cache-cpu-share 0.0)
@@ -1432,7 +1447,7 @@ start_once() {
   fi
   printf '%q ' "${args[@]}" > "$RUN_DIR/server.args"
   echo "" >> "$RUN_DIR/server.args"
-  echo "[backend] Starting llama-server ($QUANT, mode=$mode, ncmoe=$n_cpu, --moe-cache-mib $cache_mib, mtp=$ENABLE_MTP, vision=$ENABLE_VISION)"
+  echo "[backend] Starting llama-server ($QUANT, c=$CONTEXT_SIZE, mode=$mode, ncmoe=$n_cpu, --moe-cache-mib $cache_mib, mtp=$ENABLE_MTP, vision=$ENABLE_VISION)"
   env "LD_LIBRARY_PATH=$LLAMA_BIN_DIR/lib:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}" \
     "$LLAMA_SERVER" "${args[@]}" >"$SERVER_LOG" 2>&1 </dev/null &
   SERVER_PID=$!
@@ -1454,45 +1469,137 @@ wait_for_server() {
     fi
     local prog
     prog=$(awk -v e="$elapsed" 'BEGIN{p=0.05+(e/720.0)*0.82; if(p>0.87) p=0.87; printf "%.2f",p}')
-    write_status "running" "backend" "$prog" "Loading Qwen4 ($QUANT, 256K, $label, ${elapsed}s)..."
+    write_status "running" "backend" "$prog" "Loading Qwen4 ($QUANT, c=$CONTEXT_SIZE, $label, ${elapsed}s)..."
     sleep 10
   done
 }
 
-write_status "running" "backend" "0.03" "Preparing Route-B llama-server launch..."
-PROFILES=()
-if [ "$MOE_MODE" = "auto" ]; then
-  if [ "$QUANT" = "UD-IQ4_XS" ]; then
-    if [ "$ENABLE_MTP" = "0" ] && [ "$ENABLE_VISION" = "0" ]; then
-      PROFILES=("ncmoe:3:512" "ncmoe:3:0" "ncmoe:4:0" "cmoe:0:14000" "cmoe:0:13000")
-    elif [ "$ENABLE_MTP" = "0" ] && [ "$ENABLE_VISION" = "1" ]; then
-      PROFILES=("ncmoe:5:0" "ncmoe:6:0" "cmoe:0:13500" "cmoe:0:13000")
-    elif [ "$ENABLE_MTP" = "1" ] && [ "$ENABLE_VISION" = "0" ]; then
-      PROFILES=("ncmoe:6:0" "cmoe:0:14000" "cmoe:0:13000")
+select_launch_profiles() {
+  PROFILES=()
+  if [ "$MOE_MODE" = "auto" ]; then
+    if [ "$QUANT" = "UD-IQ4_XS" ]; then
+      if [ "$ENABLE_MTP" = "0" ] && [ "$ENABLE_VISION" = "0" ]; then
+        if [ "$CONTEXT_SIZE" -le 131072 ]; then
+          PROFILES=("ncmoe:0:0" "ncmoe:1:0" "ncmoe:2:0" "ncmoe:3:512" "ncmoe:4:0" "cmoe:0:14000")
+        else
+          PROFILES=("ncmoe:3:512" "ncmoe:3:0" "ncmoe:4:0" "cmoe:0:14000" "cmoe:0:13000")
+        fi
+      elif [ "$ENABLE_MTP" = "0" ] && [ "$ENABLE_VISION" = "1" ]; then
+        if [ "$CONTEXT_SIZE" -le 131072 ]; then
+          PROFILES=("ncmoe:2:0" "ncmoe:3:0" "ncmoe:5:0" "cmoe:0:13500")
+        else
+          PROFILES=("ncmoe:5:0" "ncmoe:6:0" "cmoe:0:13500" "cmoe:0:13000")
+        fi
+      elif [ "$ENABLE_MTP" = "1" ] && [ "$ENABLE_VISION" = "0" ]; then
+        PROFILES=("ncmoe:6:0" "cmoe:0:14000" "cmoe:0:13000")
+      else
+        PROFILES=("cmoe:0:13500" "cmoe:0:13000" "cmoe:0:12000")
+      fi
     else
-      PROFILES=("cmoe:0:13500" "cmoe:0:13000" "cmoe:0:12000")
+      PROFILES=("cmoe:0:13000" "cmoe:0:12000" "cmoe:0:10500" "cmoe:0:9000")
     fi
+  elif [ "$MOE_MODE" = "ncmoe" ]; then
+    local next_ncmoe=$((N_CPU_MOE + 1))
+    [ "$next_ncmoe" -gt 40 ] && next_ncmoe=40
+    PROFILES=("ncmoe:${N_CPU_MOE}:${MOE_CACHE_MIB}" "ncmoe:${N_CPU_MOE}:0" "ncmoe:${next_ncmoe}:0" "cmoe:0:13000")
   else
-    PROFILES=("cmoe:0:13000" "cmoe:0:12000" "cmoe:0:10500" "cmoe:0:9000")
+    local ATTEMPTS=("$MOE_CACHE_MIB")
+    if [ "$MOE_CACHE_MIB" -ge 12000 ]; then
+      ATTEMPTS+=(13000 12000 10500 9000)
+    elif [ "$MOE_CACHE_MIB" -gt 6000 ]; then
+      ATTEMPTS+=(8000 6000)
+    fi
+    local v p seen u
+    for v in "${ATTEMPTS[@]}"; do
+      p="cmoe:0:$v"
+      seen=0
+      for u in "${PROFILES[@]:-}"; do [ "$u" = "$p" ] && seen=1; done
+      [ "$seen" = "0" ] && PROFILES+=("$p")
+    done
   fi
-elif [ "$MOE_MODE" = "ncmoe" ]; then
-  next_ncmoe=$((N_CPU_MOE + 1))
-  [ "$next_ncmoe" -gt 40 ] && next_ncmoe=40
-  PROFILES=("ncmoe:${N_CPU_MOE}:${MOE_CACHE_MIB}" "ncmoe:${N_CPU_MOE}:0" "ncmoe:${next_ncmoe}:0" "cmoe:0:13000")
-else
-  ATTEMPTS=("$MOE_CACHE_MIB")
-  if [ "$MOE_CACHE_MIB" -ge 12000 ]; then
-    ATTEMPTS+=(13000 12000 10500 9000)
-  elif [ "$MOE_CACHE_MIB" -gt 6000 ]; then
-    ATTEMPTS+=(8000 6000)
+}
+
+start_engram_prewarm() {
+  local engram_path="$LOCAL_ROOT/$ENGRAM_REL"
+  local log_file="$RUN_DIR/engram-prewarm.log"
+  if [ ! -f "$engram_path" ]; then
+    ENGRAM_PREWARM_STATUS="skipped-missing"
+    echo "[warmup] Background Engram page-cache prewarm skipped (file missing: $engram_path)."
+    return 0
   fi
-  for v in "${ATTEMPTS[@]}"; do
-    p="cmoe:0:$v"
-    seen=0
-    for u in "${PROFILES[@]:-}"; do [ "$u" = "$p" ] && seen=1; done
-    [ "$seen" = "0" ] && PROFILES+=("$p")
-  done
-fi
+  local check_res
+  check_res=$(python3 - "$PROC_MEMINFO_PATH" "$engram_path" <<'PY' 2>/dev/null || echo "0 0 0"
+import os, sys
+meminfo_path, eng_path = sys.argv[1:3]
+avail_bytes = 0
+try:
+    with open(meminfo_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    avail_bytes = int(parts[1]) * 1024
+                break
+except Exception:
+    avail_bytes = 0
+try:
+    eng_bytes = os.path.getsize(eng_path)
+except OSError:
+    eng_bytes = 0
+margin = 4 * 1024 * 1024 * 1024
+ok = 1 if (eng_bytes > 0 and avail_bytes >= eng_bytes + margin) else 0
+print(f"{ok} {avail_bytes} {eng_bytes}")
+PY
+)
+  local ok avail_bytes eng_bytes avail_gib eng_gib
+  read -r ok avail_bytes eng_bytes <<<"$check_res"
+  avail_gib=$(awk -v b="${avail_bytes:-0}" 'BEGIN{printf "%.2f", b/1073741824}')
+  eng_gib=$(awk -v b="${eng_bytes:-0}" 'BEGIN{printf "%.2f", b/1073741824}')
+  if [ "$ok" != "1" ]; then
+    ENGRAM_PREWARM_STATUS="skipped-low-ram"
+    echo "[warmup] Background Engram page-cache prewarm skipped-low-ram (MemAvailable=${avail_gib} GiB, engram=${eng_gib} GiB, require >= engram + 4.00 GiB)."
+    return 0
+  fi
+  ENGRAM_PREWARM_STATUS="started"
+  echo "[warmup] Background Engram page-cache prewarm started (file=${engram_path}, size=${eng_gib} GiB, MemAvailable=${avail_gib} GiB)."
+  local cmd=()
+  if command -v ionice >/dev/null 2>&1 && ionice -c 3 true >/dev/null 2>&1; then
+    cmd+=(ionice -c 3)
+  fi
+  if command -v nice >/dev/null 2>&1 && nice -n 19 true >/dev/null 2>&1; then
+    cmd+=(nice -n 19)
+  fi
+  (
+    child_pid=""
+    trap '[ -n "$child_pid" ] && kill "$child_pid" 2>/dev/null || true; exit 0' TERM INT
+    t0=$(date +%s)
+    "${cmd[@]+"${cmd[@]}"}" python3 -c '
+import sys
+buf = bytearray(16 * 1024 * 1024)
+total = 0
+with open(sys.argv[1], "rb") as f:
+    while True:
+        n = f.readinto(buf)
+        if not n:
+            break
+        total += n
+print(f"read_bytes={total}")
+' "$engram_path" >"$log_file" 2>&1 &
+    child_pid=$!
+    if wait "$child_pid"; then
+      elapsed=$(( $(date +%s) - t0 ))
+      echo "[warmup] Background Engram page-cache prewarm completed (${eng_gib} GiB in ${elapsed}s)."
+    else
+      rc=$?
+      echo "[warmup] Background Engram page-cache prewarm stopped (rc=$rc)."
+    fi
+  ) </dev/null &
+  PREWARM_PID=$!
+}
+
+if [ "${QWEN4_SOURCE_ONLY:-0}" != "1" ]; then
+write_status "running" "backend" "0.03" "Preparing Route-B llama-server launch..."
+select_launch_profiles
 
 START_OK=0
 for prof in "${PROFILES[@]}"; do
@@ -1535,6 +1642,8 @@ PY
 [ -n "$MODEL_ID" ] || MODEL_ID="$ALIAS"
 echo "[backend] Healthy; model id: $MODEL_ID; profile=${FINAL_MOE_MODE} ncmoe=${FINAL_N_CPU_MOE} cache=${FINAL_MOE_CACHE_MIB} MiB"
 write_status "running" "backend" "1.0" "llama-server healthy (${FINAL_MOE_MODE}, ncmoe=${FINAL_N_CPU_MOE}, cache=${FINAL_MOE_CACHE_MIB} MiB)"
+
+start_engram_prewarm
 
 # ---------- Stage 5: warm-up and ready ----------
 write_status "running" "warmup" "0.25" "Sending a real Chinese + coding warm-up request with reasoning_effort=low..."
@@ -1604,11 +1713,13 @@ CLOUDFLARED_CACHE=""
 if [ -n "$CACHE_DIR" ]; then
   CLOUDFLARED_CACHE="$CACHE_DIR/cloudflared"
 fi
+fi # end QWEN4_SOURCE_ONLY Stage 4-5
 
 cloudflared_ok() {
   [ -x "$1" ] && "$1" --version >/dev/null 2>&1
 }
 
+if [ "${QWEN4_SOURCE_ONLY:-0}" != "1" ]; then
 if command -v cloudflared >/dev/null 2>&1 && cloudflared_ok "$(command -v cloudflared)"; then
   CLOUDFLARED_BIN=$(command -v cloudflared)
   CLOUDFLARED_SOURCE="system"
@@ -1646,6 +1757,7 @@ if [ "$CLOUDFLARED_SOURCE" = "unknown" ]; then
     fi
   fi
 fi
+fi # end QWEN4_SOURCE_ONLY Stage 4-6 prep
 
 resolve_named_tunnel_config() {
   NAMED_TUNNEL_ENABLED=0
@@ -2000,13 +2112,14 @@ open_verified_tunnel() {
 }
 
 build_outputs_json() {
-  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$MODEL_SOURCE" "$VERIFY_SHA256" "$TUNNEL_SELF_VERIFIED" "$TUNNEL_MODE" <<'PY'
+  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$MODEL_SOURCE" "$VERIFY_SHA256" "$TUNNEL_SELF_VERIFIED" "$TUNNEL_MODE" "$ENGRAM_PREWARM_STATUS" <<'PY'
 import json,sys
 (pub_api,pub_url,model,key_path,key_source,key_persisted,gpu,total,used,mem,cache,drive_connected,build_mode,cloudflared_source,
- quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,model_source,verify_sha256,tunnel_self_verified,tunnel_mode)=sys.argv[1:]
+ quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,model_source,verify_sha256,tunnel_self_verified,tunnel_mode,engram_prewarm)=sys.argv[1:]
 key=open(key_path, encoding="ascii").read()
 show_key = key_source != "user-input"
 nctx_i=int(float(nctx_total)); par_i=int(parallel); slot_i=int(float(nctx_slot))
+n_cpu_i=int(n_cpu_moe)
 print(json.dumps({
  "public_api_base": pub_api,
  "public_web_ui": pub_url,
@@ -2031,9 +2144,11 @@ print(json.dumps({
  "parallel": par_i,
  "per_slot_ctx": slot_i,
  "moe_mode": moe_mode,
- "n_cpu_moe": int(n_cpu_moe),
+ "n_cpu_moe": n_cpu_i,
  "moe_cache_mib": int(moe),
+ "full_gpu_layers": (moe_mode == "ncmoe" and n_cpu_i == 0),
  "engram_quant": engram,
+ "engram_prewarm": engram_prewarm,
  "mtp_enabled": mtp == "1",
  "vision_enabled": vision == "1",
  "warmup_predicted_per_second": float(tps or 0)
@@ -2048,24 +2163,11 @@ publish_ready_status() {
   write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($QUANT) ${note}: ${PUBLIC_API_BASE} (${TPS} tok/s, per-slot ctx ${NCTX_SLOT}, np=${PARALLEL}, tunnel=${TUNNEL_MODE})" "$OUTPUTS_JSON"
 }
 
-open_verified_tunnel || fail "Could not establish a Cloudflare tunnel after 3 attempts; llama-server itself is healthy locally."
-if [ "$TUNNEL_SELF_VERIFIED" = "1" ]; then
-  publish_ready_status "ready"
-else
-  publish_ready_status "ready (public tunnel self-check inconclusive)"
-fi
-echo "[ready] Public OpenAI API Base: $PUBLIC_API_BASE"
-echo "[ready] Public Web Chat UI:     $PUBLIC_URL"
-echo "[ready] Tunnel mode:            $TUNNEL_MODE"
-echo "[ready] Model ID:               $MODEL_ID"
-echo "[ready] Cache:                  model=$CACHE_MODE binary=$BUILD_MODE cloudflared=$CLOUDFLARED_SOURCE"
-echo "[ready] Context:                total=$CONTEXT_SIZE parallel=$PARALLEL per-slot=$NCTX_SLOT"
-echo "[ready] API key source:         $API_KEY_SOURCE (persisted to Drive: $API_KEY_PERSISTED)"
-if [ "$API_KEY_SOURCE" != "user-input" ]; then
-  echo "[ready] API Key:                $API_KEY"
-else
-  echo "[ready] API Key:                (using user-supplied secret)"
-fi
+keep_colab_jupyter_alive() {
+  [ -n "${SERVER_PID:-}" ] && kill -0 "$SERVER_PID" 2>/dev/null || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  curl --noproxy '*' -fsS -m 5 "$COLAB_JUPYTER_KEEPALIVE_URL" >/dev/null 2>&1 || true
+}
 
 slots_busy() {
   python3 - "$API_PORT" "$RUN_DIR/api-key" <<'PY' >/dev/null 2>&1
@@ -2135,8 +2237,30 @@ restart_tunnel_if_needed() {
   return 1
 }
 
+if [ "${QWEN4_SOURCE_ONLY:-0}" != "1" ]; then
+open_verified_tunnel || fail "Could not establish a Cloudflare tunnel after 3 attempts; llama-server itself is healthy locally."
+if [ "$TUNNEL_SELF_VERIFIED" = "1" ]; then
+  publish_ready_status "ready"
+else
+  publish_ready_status "ready (public tunnel self-check inconclusive)"
+fi
+echo "[ready] Public OpenAI API Base: $PUBLIC_API_BASE"
+echo "[ready] Public Web Chat UI:     $PUBLIC_URL"
+echo "[ready] Tunnel mode:            $TUNNEL_MODE"
+echo "[ready] Model ID:               $MODEL_ID"
+echo "[ready] Cache:                  model=$CACHE_MODE binary=$BUILD_MODE cloudflared=$CLOUDFLARED_SOURCE"
+echo "[ready] Context:                total=$CONTEXT_SIZE parallel=$PARALLEL per-slot=$NCTX_SLOT"
+echo "[ready] MoE / Prewarm:          mode=$FINAL_MOE_MODE ncmoe=$FINAL_N_CPU_MOE cache=$FINAL_MOE_CACHE_MIB engram_prewarm=$ENGRAM_PREWARM_STATUS"
+echo "[ready] API key source:         $API_KEY_SOURCE (persisted to Drive: $API_KEY_PERSISTED)"
+if [ "$API_KEY_SOURCE" != "user-input" ]; then
+  echo "[ready] API Key:                $API_KEY"
+else
+  echo "[ready] API Key:                (using user-supplied secret)"
+fi
+
 stop_heartbeat_loop
 touch_heartbeat
+echo "[keepalive] Colab local Jupyter activity keepalive enabled (prevents ~20m headless reclaim; Playground watchdog limits remain in effect)."
 while true; do
   sleep 15
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -2144,7 +2268,13 @@ while true; do
     fail "llama-server exited unexpectedly."
   fi
   restart_tunnel_if_needed
+  now_ka=$(date +%s)
+  if [ $((now_ka - LAST_JUPYTER_KEEPALIVE)) -ge "$JUPYTER_KEEPALIVE_INTERVAL" ]; then
+    keep_colab_jupyter_alive
+    LAST_JUPYTER_KEEPALIVE=$now_ka
+  fi
   if slots_busy; then
     touch_heartbeat
   fi
 done
+fi # end QWEN4_SOURCE_ONLY main loop
