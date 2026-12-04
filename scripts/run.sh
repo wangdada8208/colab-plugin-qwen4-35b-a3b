@@ -2021,6 +2021,46 @@ else
   start_engram_prewarm
 fi
 
+verify_local_api_auth() {
+  python3 - "$API_PORT" "$RUN_DIR/api-key" "$ALIAS" <<'PY' >"$RUN_DIR/local-api-verify.log" 2>&1
+import json, sys, time, urllib.error, urllib.request
+port, key_path, alias = sys.argv[1:4]
+key = open(key_path, encoding="ascii").read()
+base = f"http://127.0.0.1:{port}"
+ua = "curl/8.5.0"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+last_err = "not attempted"
+for _ in range(10):
+    try:
+        unauth_req = urllib.request.Request(f"{base}/v1/models", headers={"User-Agent": ua})
+        try:
+            with opener.open(unauth_req, timeout=5) as r:
+                last_err = f"local unauthenticated probe expected 401, got {r.status}"
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                auth_req = urllib.request.Request(
+                    f"{base}/v1/models",
+                    headers={"Authorization": "Bearer " + key, "User-Agent": ua},
+                )
+                with opener.open(auth_req, timeout=8) as r:
+                    body = json.load(r)
+                    data = body.get("data") or []
+                    ids = [m.get("id") for m in data if isinstance(m, dict)]
+                    if r.status == 200 and alias in ids:
+                        print("LOCAL_API_AUTH_OK", base, ids)
+                        raise SystemExit(0)
+                    last_err = f"local authenticated probe returned HTTP {r.status} with models={ids!r} (expected {alias!r})"
+            else:
+                last_err = f"local unauthenticated probe expected 401, got {e.code}"
+    except SystemExit:
+        raise
+    except Exception as exc:
+        last_err = str(exc)
+    time.sleep(1)
+raise SystemExit(f"Local API authentication verification failed: {last_err}")
+PY
+}
+
 # ---------- Stage 5: warm-up and ready ----------
 write_status "running" "warmup" "0.25" "Verifying /health, /v1/models auth, and warm-up completion ($ENGINE)..."
 if ! verify_local_api_auth; then
@@ -2313,46 +2353,6 @@ wait_for_tunnel_registration() {
     elapsed=$((elapsed + 1))
   done
   return 1
-}
-
-verify_local_api_auth() {
-  python3 - "$API_PORT" "$RUN_DIR/api-key" "$ALIAS" <<'PY' >"$RUN_DIR/local-api-verify.log" 2>&1
-import json, sys, time, urllib.error, urllib.request
-port, key_path, alias = sys.argv[1:4]
-key = open(key_path, encoding="ascii").read()
-base = f"http://127.0.0.1:{port}"
-ua = "curl/8.5.0"
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-last_err = "not attempted"
-for _ in range(10):
-    try:
-        unauth_req = urllib.request.Request(f"{base}/v1/models", headers={"User-Agent": ua})
-        try:
-            with opener.open(unauth_req, timeout=5) as r:
-                last_err = f"local unauthenticated probe expected 401, got {r.status}"
-        except urllib.error.HTTPError as e:
-            if e.code == 401:
-                auth_req = urllib.request.Request(
-                    f"{base}/v1/models",
-                    headers={"Authorization": "Bearer " + key, "User-Agent": ua},
-                )
-                with opener.open(auth_req, timeout=8) as r:
-                    body = json.load(r)
-                    data = body.get("data") or []
-                    ids = [m.get("id") for m in data if isinstance(m, dict)]
-                    if r.status == 200 and alias in ids:
-                        print("LOCAL_API_AUTH_OK", base, ids)
-                        raise SystemExit(0)
-                    last_err = f"local authenticated probe returned HTTP {r.status} with models={ids!r} (expected {alias!r})"
-            else:
-                last_err = f"local unauthenticated probe expected 401, got {e.code}"
-    except SystemExit:
-        raise
-    except Exception as exc:
-        last_err = str(exc)
-    time.sleep(1)
-raise SystemExit(f"Local API authentication verification failed: {last_err}")
-PY
 }
 
 verify_public_tunnel() {
