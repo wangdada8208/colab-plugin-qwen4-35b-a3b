@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Colab Playground worker for unsloth/Qwen4-35B-A3B-GGUF on an L4 runtime.
+# Colab Playground worker for unsloth/Qwen4-35B-A3B-GGUF on an L4 runtime (PolyStrata default + llama.cpp).
 set -euo pipefail
 
-QWEN4_RUN_VERSION="0.5.0"
+QWEN4_RUN_VERSION="0.6.0"
 RUN_DIR="${PLUGIN_RUN_DIR:-/tmp/qwen4-plugin-run}"
 STATUS_FILE="${PLUGIN_STATUS_FILE:-$RUN_DIR/status.json}"
 HEARTBEAT_FILE="${PLUGIN_HEARTBEAT:-$RUN_DIR/heartbeat}"
@@ -18,6 +18,17 @@ case "$CACHE_SUBDIR" in
   *..*) echo "cache_dir must not contain '..'"; exit 2 ;;
 esac
 
+ENGINE="${PLUGIN_INPUT_ENGINE:-polystrata}"
+case "$ENGINE" in
+  polystrata|llama-cpp) ;;
+  *) echo "engine must be polystrata or llama-cpp (got: $ENGINE)"; exit 2 ;;
+esac
+POLYSTRATA_DRAFTER="${PLUGIN_INPUT_POLYSTRATA_DRAFTER:-mtp}"
+case "$POLYSTRATA_DRAFTER" in
+  mtp|dflash2|none) ;;
+  *) echo "polystrata_drafter must be mtp, dflash2, or none (got: $POLYSTRATA_DRAFTER)"; exit 2 ;;
+esac
+
 MODEL_SOURCE="${PLUGIN_INPUT_MODEL_SOURCE:-hf-fast}"
 case "$MODEL_SOURCE" in
   hf-fast|drive) ;;
@@ -25,7 +36,7 @@ case "$MODEL_SOURCE" in
 esac
 VERIFY_SHA256_IN="${PLUGIN_INPUT_VERIFY_SHA256:-0}"
 
-CONTEXT_SIZE="${PLUGIN_INPUT_CONTEXT_SIZE:-131072}"
+CONTEXT_SIZE="${PLUGIN_INPUT_CONTEXT_SIZE:-262144}"
 PARALLEL="${PLUGIN_INPUT_PARALLEL:-1}"
 case "$PARALLEL" in
   1|2|4) ;;
@@ -52,16 +63,23 @@ if bool_enabled "$VERIFY_SHA256_IN"; then VERIFY_SHA256=1; else VERIFY_SHA256=0;
 export QWEN4_VERIFY_SHA256="$VERIFY_SHA256"
 
 MODEL_REPO="unsloth/Qwen4-35B-A3B-GGUF"
+DFLASH2_REPO="RadixArk/Qwen4-35B-A3B-Dflash2"
 case "$QUANT" in
   UD-IQ4_XS)
     MODEL_REL="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
     MODEL_SIZE=20516282464
     MODEL_SHA256="513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"
+    SHARD2_REL="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+    SHARD2_SIZE=11520258240
+    SHARD2_SHA256="419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
     ;;
   UD-Q4_K_XL)
     MODEL_REL="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
     MODEL_SIZE=24719106144
     MODEL_SHA256="c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+    SHARD2_REL="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+    SHARD2_SIZE=11520258240
+    SHARD2_SHA256="419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
     ;;
   *)
     echo "quant must be UD-IQ4_XS or UD-Q4_K_XL (got: $QUANT)"
@@ -70,19 +88,37 @@ case "$QUANT" in
 esac
 ENGRAM_REL="engram/Qwen4-35B-A3B-engram-${ENGRAM_QUANT}.gguf_file"
 MMPROJ_REL="mmproj-BF16.gguf"
+DFLASH2_CFG_REL="drafters/qwen4-dflash2/config.json"
+DFLASH2_WEIGHTS_REL="drafters/qwen4-dflash2/model.safetensors"
 ALIAS="Qwen4-35B-A3B"
 
 ENGRAM_Q8_SIZE=21760487616
 ENGRAM_IQ4_SIZE=11520258240
 MMPROJ_SIZE=902822144
+DFLASH2_CFG_SIZE=2072
+DFLASH2_WEIGHTS_SIZE=790326352
 ENGRAM_Q8_SHA256="0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec"
 ENGRAM_IQ4_SHA256="da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b"
 MMPROJ_SHA256="db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+DFLASH2_CFG_SHA256="62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+DFLASH2_WEIGHTS_SHA256="50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"
 
-LOCAL_ROOT="/content/qwen4-cache"
-LLAMA_BIN_DIR="/content/llama-bin"
+LOCAL_ROOT="${QWEN4_LOCAL_ROOT:-/content/qwen4-cache}"
+LLAMA_BIN_DIR="${LLAMA_BIN_DIR:-/content/llama-bin}"
 LLAMA_SERVER="$LLAMA_BIN_DIR/bin/llama-server"
 ARCHIVE_NAME="llama-server-l4-sm89.tar.zst"
+POLY_ROOT="${POLY_ROOT:-/content/polystrata}"
+POLY_BIN_DIR="${POLY_BIN_DIR:-$POLY_ROOT/engine-poly}"
+POLY_PACK_DIR="${POLY_PACK_DIR:-$POLY_ROOT/pack}"
+POLY_REPO_DIR="${POLY_REPO_DIR:-/content/polystrata-repo}"
+POLY_REPO_URL="${POLY_REPO_URL:-https://github.com/simplexai-labs/PolyStrata}"
+POLY_REPO_TAG="${POLY_REPO_TAG:-v0.2.20-poly.10}"
+POLY_ARCHIVE_NAME="strata-poly-linux-x64-cuda13-ba2ae79b8a871167.tar.gz"
+POLY_RELEASE_URL="${POLY_RELEASE_URL:-https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.10/strata-poly-linux-x64-cuda13-ba2ae79b8a871167.tar.gz}"
+POLY_ARCHIVE_SIZE="${POLY_ARCHIVE_SIZE:-91051204}"
+POLY_ARCHIVE_SHA256="${POLY_ARCHIVE_SHA256:-69a297b4cd44f4220faf582af410f9caf4d2f206c5daefffeb5054bb28362b8b}"
+POLY_CFG_FILE="$RUN_DIR/strata-qwen4.json"
+POLY_ENGINE_LOG="$RUN_DIR/strata-engine.log"
 SERVER_LOG="$RUN_DIR/server.log"
 
 mkdir -p "$RUN_DIR"
@@ -230,9 +266,12 @@ fi
 expected_size_for() {
   case "$1" in
     "$MODEL_REL") echo "$MODEL_SIZE" ;;
+    "$SHARD2_REL") echo "$SHARD2_SIZE" ;;
     engram/*Q8_0.gguf_file) echo "$ENGRAM_Q8_SIZE" ;;
     engram/*IQ4_NL.gguf_file) echo "$ENGRAM_IQ4_SIZE" ;;
     "$MMPROJ_REL") echo "$MMPROJ_SIZE" ;;
+    "$DFLASH2_CFG_REL") echo "$DFLASH2_CFG_SIZE" ;;
+    "$DFLASH2_WEIGHTS_REL") echo "$DFLASH2_WEIGHTS_SIZE" ;;
     *) echo "0" ;;
   esac
 }
@@ -240,15 +279,41 @@ expected_size_for() {
 expected_sha_for() {
   case "$1" in
     "$MODEL_REL") echo "$MODEL_SHA256" ;;
+    "$SHARD2_REL") echo "$SHARD2_SHA256" ;;
     engram/*Q8_0.gguf_file) echo "$ENGRAM_Q8_SHA256" ;;
     engram/*IQ4_NL.gguf_file) echo "$ENGRAM_IQ4_SHA256" ;;
     "$MMPROJ_REL") echo "$MMPROJ_SHA256" ;;
+    "$DFLASH2_CFG_REL") echo "$DFLASH2_CFG_SHA256" ;;
+    "$DFLASH2_WEIGHTS_REL") echo "$DFLASH2_WEIGHTS_SHA256" ;;
     *) echo "" ;;
   esac
 }
 
+expected_repo_for() {
+  case "$1" in
+    "$DFLASH2_CFG_REL"|"$DFLASH2_WEIGHTS_REL") echo "$DFLASH2_REPO" ;;
+    *) echo "$MODEL_REPO" ;;
+  esac
+}
+
+expected_hf_rel_for() {
+  case "$1" in
+    "$DFLASH2_CFG_REL") echo "config.json" ;;
+    "$DFLASH2_WEIGHTS_REL") echo "model.safetensors" ;;
+    *) echo "$1" ;;
+  esac
+}
+
 required_rels() {
-  printf '%s\n' "$MODEL_REL" "$ENGRAM_REL"
+  printf '%s\n' "$MODEL_REL"
+  if [ "$ENGINE" = "polystrata" ]; then
+    printf '%s\n' "$SHARD2_REL"
+    if [ "$POLYSTRATA_DRAFTER" = "dflash2" ]; then
+      printf '%s\n' "$DFLASH2_CFG_REL" "$DFLASH2_WEIGHTS_REL"
+    fi
+  else
+    printf '%s\n' "$ENGRAM_REL"
+  fi
   if [ "$ENABLE_VISION" = "1" ]; then
     printf '%s\n' "$MMPROJ_REL"
   fi
@@ -500,6 +565,8 @@ def download(repo, root, jobs_path, verify_value=None, mode="normal"):
         jobs = json.load(f)
     for job in jobs:
         rel, size, sha = job["rel"], int(job["size"]), job.get("sha256") or ""
+        job_repo = job.get("repo") or repo
+        hf_rel = job.get("hf_rel") or rel
         dest = os.path.join(root, rel)
         if file_ok(dest, size, sha, verify):
             print(f"already complete: {rel}", flush=True)
@@ -507,7 +574,15 @@ def download(repo, root, jobs_path, verify_value=None, mode="normal"):
         if os.path.lexists(dest):
             os.remove(dest)
         print(f"downloading ({mode}): {rel}", flush=True)
-        path = hf_hub_download(repo_id=repo, filename=rel, local_dir=root)
+        if hf_rel == rel:
+            path = hf_hub_download(repo_id=job_repo, filename=hf_rel, local_dir=root)
+        else:
+            stage_dir = os.path.join(root, ".hf-hub-stage")
+            os.makedirs(stage_dir, exist_ok=True)
+            got = hf_hub_download(repo_id=job_repo, filename=hf_rel, local_dir=stage_dir)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            os.replace(got, dest)
+            path = dest
         if os.path.getsize(path) != size:
             raise SystemExit(f"downloaded size mismatch for {rel}: {os.path.getsize(path)} != {size}")
         if verify and sha:
@@ -599,7 +674,17 @@ def aria2_download(repo, root, jobs_path, stage_root, verify_value=None):
             cleanup_bad_staged(staged)
         elif os.path.exists(staged) and os.path.getsize(staged) > size:
             cleanup_bad_staged(staged)
-        queue.append({"idx": idx, "rel": rel, "size": size, "sha256": sha, "dst": dst, "sdir": sdir, "staged": staged})
+        queue.append({
+            "idx": idx,
+            "rel": rel,
+            "hf_rel": job.get("hf_rel") or rel,
+            "repo": job.get("repo") or repo,
+            "size": size,
+            "sha256": sha,
+            "dst": dst,
+            "sdir": sdir,
+            "staged": staged,
+        })
 
     if not queue:
         print(json.dumps({"ok": True, "bytes": total, "verify_sha256": verify, "workers": 2, "downloaded": 0}, sort_keys=True), flush=True)
@@ -615,8 +700,8 @@ def aria2_download(repo, root, jobs_path, stage_root, verify_value=None):
 
     def start_one(item):
         os.makedirs(item["sdir"], exist_ok=True)
-        quoted_rel = urllib.parse.quote(item["rel"], safe="/")
-        url = f"{base_url}/{repo}/resolve/main/{quoted_rel}?download=true"
+        quoted_rel = urllib.parse.quote(item["hf_rel"], safe="/")
+        url = f"{base_url}/{item['repo']}/resolve/main/{quoted_rel}?download=true"
         log_path = os.path.join(stage_root, "logs", f"{item['idx']:02d}-" + os.path.basename(item["rel"]) + ".log")
         cmd = [
             "aria2c",
@@ -792,19 +877,27 @@ for line in sys.stdin:
     line = line.rstrip("\n")
     if not line:
         continue
-    rel, size, sha = line.split("\t", 2)
-    jobs.append({"rel": rel, "size": int(size), "sha256": sha})
+    parts = line.split("\t")
+    rel, size, sha = parts[0], parts[1], parts[2]
+    job = {"rel": rel, "size": int(size), "sha256": sha}
+    if len(parts) > 3 and parts[3]:
+        job["repo"] = parts[3]
+    if len(parts) > 4 and parts[4]:
+        job["hf_rel"] = parts[4]
+    jobs.append(job)
 with open(out, "w", encoding="utf-8") as f:
     json.dump(jobs, f, indent=2)' "$RUN_DIR/jobs.json"
 }
 
 prepare_jobs_json() {
-  local rel sha size
+  local rel sha size repo hf_rel
   {
     while IFS= read -r rel; do
       size="$(expected_size_for "$rel")"
       sha="$(expected_sha_for "$rel")"
-      printf '%s\t%s\t%s\n' "$rel" "$size" "$sha"
+      repo="$(expected_repo_for "$rel")"
+      hf_rel="$(expected_hf_rel_for "$rel")"
+      printf '%s\t%s\t%s\t%s\t%s\n' "$rel" "$size" "$sha" "$repo" "$hf_rel"
     done < <(required_rels)
   } | write_jobs_json
 }
@@ -1230,6 +1323,134 @@ verify_binary() {
   grep -q 'CUDA' "$RUN_DIR/devices.log"
 }
 
+verify_poly_archive_file() {
+  local archive="$1"
+  [ -f "$archive" ] || return 1
+  local got_size got_sha
+  got_size=$(file_size "$archive")
+  [ "$got_size" = "$POLY_ARCHIVE_SIZE" ] || return 1
+  got_sha=$(sha256_of_file "$archive")
+  [ "$got_sha" = "$POLY_ARCHIVE_SHA256" ]
+}
+
+extract_poly_archive() {
+  local archive="$1"
+  rm -rf "$POLY_BIN_DIR.tmp"
+  mkdir -p "$POLY_BIN_DIR.tmp"
+  tar -xzf "$archive" -C "$POLY_BIN_DIR.tmp"
+  chmod +x "$POLY_BIN_DIR.tmp/strata-poly" 2>/dev/null || true
+  if [ -f "$POLY_BIN_DIR.tmp/strata-vision" ]; then
+    chmod +x "$POLY_BIN_DIR.tmp/strata-vision" 2>/dev/null || true
+  fi
+  rm -rf "$POLY_BIN_DIR"
+  mv "$POLY_BIN_DIR.tmp" "$POLY_BIN_DIR"
+}
+
+verify_poly_binary() {
+  [ -x "$POLY_BIN_DIR/strata-poly" ] || return 1
+  local envspec="LD_LIBRARY_PATH=$POLY_BIN_DIR:/usr/lib64-nvidia:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+  local rc=0
+  env "$envspec" "$POLY_BIN_DIR/strata-poly" --help >"$RUN_DIR/poly-help.log" 2>&1 || rc=$?
+  if [ "$rc" != "0" ] && [ "$rc" != "2" ]; then
+    return 1
+  fi
+  grep -q -- '--basinkv' "$RUN_DIR/poly-help.log"
+}
+
+prepare_polystrata_repo() {
+  if [ -f "$POLY_REPO_DIR/terminal/serve/server.py" ] && [ -f "$POLY_REPO_DIR/terminal/tools/strata_tokenizer.py" ]; then
+    echo "[build] Reusing existing PolyStrata checkout at $POLY_REPO_DIR."
+    return 0
+  fi
+  rm -rf "$POLY_REPO_DIR.tmp"
+  if ! git clone --depth 1 --branch "$POLY_REPO_TAG" "$POLY_REPO_URL" "$POLY_REPO_DIR.tmp" >"$RUN_DIR/poly-clone.log" 2>&1; then
+    echo "[build] warning: tag clone $POLY_REPO_TAG failed; falling back to main." >>"$RUN_DIR/poly-clone.log"
+    rm -rf "$POLY_REPO_DIR.tmp"
+    git clone --depth 1 "$POLY_REPO_URL" "$POLY_REPO_DIR.tmp" >>"$RUN_DIR/poly-clone.log" 2>&1 || return 1
+  fi
+  rm -rf "$POLY_REPO_DIR"
+  mv "$POLY_REPO_DIR.tmp" "$POLY_REPO_DIR"
+  [ -f "$POLY_REPO_DIR/terminal/serve/server.py" ] && [ -f "$POLY_REPO_DIR/terminal/tools/strata_tokenizer.py" ]
+}
+
+ensure_polystrata_python_deps() {
+  local missing
+  missing=$(python3 - <<'PY' 2>/dev/null || echo "regex jinja2 psutil pillow truststore"
+missing = []
+for mod, pkg in (("regex", "regex"), ("jinja2", "jinja2"), ("psutil", "psutil"), ("PIL", "pillow"), ("truststore", "truststore")):
+    try:
+        __import__(mod)
+    except Exception:
+        missing.append(pkg)
+print(" ".join(missing))
+PY
+)
+  if [ -n "$missing" ]; then
+    echo "[build] Installing missing PolyStrata Python packages: $missing"
+    # shellcheck disable=SC2086
+    python3 -m pip install -q --disable-pip-version-check $missing >"$RUN_DIR/pip-poly.log" 2>&1 || return 1
+  fi
+}
+
+prepare_polystrata_engine() {
+  write_status "running" "build" "0.05" "Preparing PolyStrata CUDA 13 prebuilt engine (zero compile)..."
+  mkdir -p "$POLY_ROOT"
+  local drive_archive=""
+  if [ -n "${CACHE_DIR:-}" ] && [ -s "$CACHE_DIR/$POLY_ARCHIVE_NAME" ]; then
+    drive_archive="$CACHE_DIR/$POLY_ARCHIVE_NAME"
+  fi
+
+  if verify_poly_binary; then
+    BUILD_MODE="local-reuse"
+    echo "[build] Reusing existing local strata-poly binary."
+  elif [ -n "$drive_archive" ] && verify_poly_archive_file "$drive_archive"; then
+    BUILD_MODE="google-drive-cache"
+    echo "[build] Extracting cached strata-poly from Drive..."
+    write_status "running" "build" "0.30" "Extracting cached strata-poly from Drive..."
+    extract_poly_archive "$drive_archive" || fail "Failed to extract cached $POLY_ARCHIVE_NAME."
+    verify_poly_binary || fail "Cached strata-poly failed verification."
+  else
+    BUILD_MODE="release-download"
+    local tmp_archive="$RUN_DIR/$POLY_ARCHIVE_NAME.tmp"
+    local dst_archive="$RUN_DIR/$POLY_ARCHIVE_NAME"
+    local dl_ok=0
+    write_status "running" "build" "0.20" "Downloading PolyStrata CUDA 13 prebuilt release (91 MB, zero compile)..."
+    for attempt in 1 2 3; do
+      rm -f "$tmp_archive"
+      if curl -fsSL --connect-timeout 15 --max-time 180 "$POLY_RELEASE_URL" -o "$tmp_archive" 2>>"$RUN_DIR/poly-download.log"; then
+        if verify_poly_archive_file "$tmp_archive"; then
+          mv -f "$tmp_archive" "$dst_archive"
+          dl_ok=1
+          break
+        fi
+        echo "PolyStrata archive size/SHA-256 verification failed (attempt $attempt)" >>"$RUN_DIR/poly-download.log"
+      else
+        echo "curl failed (attempt $attempt)" >>"$RUN_DIR/poly-download.log"
+      fi
+      sleep $((attempt * 2))
+    done
+    [ "$dl_ok" = "1" ] || fail "Failed to download and verify $POLY_ARCHIVE_NAME; see poly-download.log."
+    extract_poly_archive "$dst_archive" || fail "Failed to extract $POLY_ARCHIVE_NAME."
+    verify_poly_binary || fail "Downloaded strata-poly failed verification."
+    if [ -n "${CACHE_DIR:-}" ]; then
+      write_status "running" "build" "0.55" "Caching verified strata-poly archive to Google Drive..."
+      if atomic_copy_file "$dst_archive" "$CACHE_DIR/$POLY_ARCHIVE_NAME" ""; then
+        BUILD_MODE="release-download-and-cached"
+        echo "[build] Saved $POLY_ARCHIVE_NAME to Drive cache for instant reuse."
+      else
+        echo "[build] warning: could not save $POLY_ARCHIVE_NAME to Drive cache." >&2
+      fi
+    fi
+    rm -f "$dst_archive" "$tmp_archive"
+  fi
+
+  write_status "running" "build" "0.72" "Cloning PolyStrata server ($POLY_REPO_TAG)..."
+  prepare_polystrata_repo || fail "Failed to clone PolyStrata repository; see poly-clone.log."
+  write_status "running" "build" "0.88" "Checking PolyStrata Python runtime dependencies..."
+  ensure_polystrata_python_deps || fail "Failed to install PolyStrata Python dependencies; see pip-poly.log."
+  write_status "running" "build" "1.0" "PolyStrata engine and server ready ($BUILD_MODE)"
+}
+
 if [ "${QWEN4_SOURCE_ONLY:-0}" != "1" ]; then
 # ---------- Stage 1: checks ----------
 write_status "running" "check" "0.1" "Checking GPU, port and runtime tools..."
@@ -1263,6 +1484,10 @@ case "$ENGRAM_QUANT" in
   Q8_0|IQ4_NL) ;;
   *) fail "engram_quant must be Q8_0 or IQ4_NL." ;;
 esac
+if [ "$ENGINE" = "polystrata" ] && [ "$PARALLEL" != "1" ]; then
+  echo "[check] note: PolyStrata --basinkv uses single-sequence FIFO (--batch 0); ignoring parallel=$PARALLEL and queuing requests cleanly."
+  PARALLEL=1
+fi
 
 CACHE_DIR=""
 if [ -n "$DRIVE_DIR" ]; then
@@ -1277,14 +1502,17 @@ else
   echo "[check] Google Drive is not connected for this run; using VM-local cache only."
 fi
 resolve_api_key
-write_status "running" "check" "1.0" "GPU $GPU_NAME (${GPU_MEM_MIB} MiB) verified; API key source: $API_KEY_SOURCE"
+write_status "running" "check" "1.0" "GPU $GPU_NAME (${GPU_MEM_MIB} MiB) verified; engine=$ENGINE; API key source: $API_KEY_SOURCE"
 
 # ---------- Stage 2: model files ----------
 if ! acquire_model_files; then
   fail "Model files could not be acquired. Check hf-fast.log, download-normal.log, download-single.log, copy.log, network access, and Drive cache integrity."
 fi
 
-# ---------- Stage 3: llama-server binary ----------
+# ---------- Stage 3: engine binary ----------
+if [ "$ENGINE" = "polystrata" ]; then
+  prepare_polystrata_engine
+else
 write_status "running" "build" "0.05" "Checking cached sm_89 llama-server..."
 ARCHIVE_PATH=""
 if [ -n "$CACHE_DIR" ] && [ -s "$CACHE_DIR/$ARCHIVE_NAME" ]; then
@@ -1375,19 +1603,135 @@ PY
   echo "[build] Compiled llama.cpp commit $COMMIT for sm_89."
   write_status "running" "build" "1.0" "sm_89 llama-server compiled and cached"
 fi
+fi
 fi # end QWEN4_SOURCE_ONLY Stage 1-3
 
-# ---------- Stage 4: start llama-server ----------
+# ---------- Stage 4: start inference server ----------
 health_ok() {
   python3 - "$API_PORT" <<'PY' >/dev/null 2>&1
 import json, sys, urllib.request
 try:
     with urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/health", timeout=3) as r:
         data = json.load(r)
-    sys.exit(0 if data.get("status") == "ok" else 1)
+    if data.get("status") != "ok":
+        sys.exit(1)
+    if "loaded" in data and data.get("loaded") is not True:
+        sys.exit(1)
+    sys.exit(0)
 except Exception:
     sys.exit(1)
 PY
+}
+
+write_polystrata_config() {
+  local threads
+  threads=$(nproc 2>/dev/null || echo 12)
+  python3 - "$POLY_CFG_FILE" "$POLY_BIN_DIR" "$POLY_REPO_DIR" "$POLY_PACK_DIR" "$LOCAL_ROOT" "$MODEL_REL" "$MMPROJ_REL" "$DFLASH2_WEIGHTS_REL" "$ALIAS" "$API_PORT" "$CONTEXT_SIZE" "$threads" "$POLYSTRATA_DRAFTER" "$ENABLE_VISION" "$RUN_DIR/api-key" "$POLY_ENGINE_LOG" <<'PY'
+import json, os, sys
+
+(
+    cfg_path, poly_bin_dir, poly_repo_dir, poly_pack_dir,
+    local_root, model_rel, mmproj_rel, dflash2_rel,
+    alias, api_port_s, ctx_s, threads_s, drafter, vision_s,
+    key_path, engine_log,
+) = sys.argv[1:17]
+
+with open(key_path, encoding="ascii") as f:
+    api_key = f.read().strip()
+if not api_key:
+    raise SystemExit("api-key file is empty")
+
+lib_dirs = [d for d in (poly_bin_dir, "/usr/lib64-nvidia", "/usr/local/cuda/lib64") if os.path.isdir(d)]
+if poly_bin_dir not in lib_dirs:
+    lib_dirs.insert(0, poly_bin_dir)
+
+args = [
+    "--model", os.path.join(local_root, model_rel),
+    "--max-context", str(int(ctx_s)),
+    "--threads", str(max(1, int(threads_s))),
+]
+if drafter == "dflash2":
+    args += ["--draft-model", os.path.join(local_root, dflash2_rel)]
+elif drafter == "none":
+    args.append("--no-draft")
+elif drafter != "mtp":
+    raise SystemExit(f"unsupported polystrata_drafter: {drafter}")
+
+cfg = {
+    "exe": os.path.join(poly_bin_dir, "strata-poly"),
+    "cwd": os.path.join(poly_repo_dir, "terminal"),
+    "tokenizer": os.path.join(poly_pack_dir, "tokenizer"),
+    "model_name": alias,
+    "display_name": alias,
+    "arch": "qwen4exp",
+    "log": engine_log,
+    "lib_dirs": lib_dirs,
+    "port": int(api_port_s),
+    "host": "127.0.0.1",
+    "api_key": api_key,
+    "basinkv": True,
+    "engine_silence_s": 0,
+    "parallel": 1,
+    "drafting": "off" if drafter == "none" else drafter,
+    "args": args,
+}
+if drafter == "none":
+    cfg["mtp"] = False
+if vision_s == "1":
+    cfg["vision"] = {
+        "exe": os.path.join(poly_bin_dir, "strata-vision"),
+        "mmproj": os.path.join(local_root, mmproj_rel),
+        "model": os.path.join(local_root, model_rel),
+        "gpu": True,
+        "max_tokens": 1024,
+    }
+
+os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+tmp = cfg_path + ".tmp"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, cfg_path)
+    os.chmod(cfg_path, 0o600)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+}
+
+extract_polystrata_tokenizer() {
+  if [ -f "$POLY_PACK_DIR/tokenizer/vocab.json" ]; then
+    echo "[backend] Reusing extracted PolyStrata tokenizer in $POLY_PACK_DIR/tokenizer."
+    return 0
+  fi
+  mkdir -p "$POLY_PACK_DIR"
+  echo "[backend] Extracting PolyStrata tokenizer from shard 1..."
+  python3 "$POLY_REPO_DIR/terminal/tools/strata_tokenizer.py" \
+    --gguf "$LOCAL_ROOT/$MODEL_REL" \
+    --out "$POLY_PACK_DIR" >"$RUN_DIR/tokenizer.log" 2>&1 || return 1
+  [ -f "$POLY_PACK_DIR/tokenizer/vocab.json" ]
+}
+
+start_polystrata_server() {
+  write_polystrata_config
+  echo "[backend] Starting PolyStrata serve.server ($QUANT, c=$CONTEXT_SIZE, basinkv=1, drafter=$POLYSTRATA_DRAFTER, vision=$ENABLE_VISION, model_name=$ALIAS)"
+  env "PYTHONPATH=$POLY_REPO_DIR/terminal" \
+      "LD_LIBRARY_PATH=$POLY_BIN_DIR:/usr/lib64-nvidia:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" \
+      "STRATA_NO_PRESET=1" \
+      python3 -m serve.server \
+      --engine strata \
+      --config "$POLY_CFG_FILE" \
+      --host 127.0.0.1 \
+      --port "$API_PORT" >"$SERVER_LOG" 2>&1 </dev/null &
+  SERVER_PID=$!
 }
 
 kill_server_if_any() {
@@ -1470,7 +1814,11 @@ wait_for_server() {
     local prog
     prog=$(awk -v e="$elapsed" 'BEGIN{p=0.05+(e/720.0)*0.82; if(p>0.87) p=0.87; printf "%.2f",p}')
     write_status "running" "backend" "$prog" "Loading Qwen4 ($QUANT, c=$CONTEXT_SIZE, $label, ${elapsed}s)..."
-    sleep 10
+    if [ "$elapsed" -lt 60 ]; then
+      sleep 3
+    else
+      sleep 10
+    fi
   done
 }
 
@@ -1598,34 +1946,58 @@ print(f"read_bytes={total}")
 }
 
 if [ "${QWEN4_SOURCE_ONLY:-0}" != "1" ]; then
-write_status "running" "backend" "0.03" "Preparing Route-B llama-server launch..."
-select_launch_profiles
-
-START_OK=0
-for prof in "${PROFILES[@]}"; do
-  IFS=':' read -r p_mode p_ncmoe p_cache <<<"$prof"
-  kill_server_if_any
+if [ "$ENGINE" = "polystrata" ]; then
+  write_status "running" "backend" "0.05" "Extracting PolyStrata tokenizer from GGUF shard 1..."
+  extract_polystrata_tokenizer || {
+    cat "$RUN_DIR/tokenizer.log" 2>/dev/null || true
+    fail "PolyStrata tokenizer extraction failed; see tokenizer.log."
+  }
   : > "$SERVER_LOG"
-  start_once "$p_mode" "$p_ncmoe" "$p_cache"
-  wait_for_server "${p_mode}:${p_ncmoe}:${p_cache}"
-  rc=$?
-  if [ "$rc" = "0" ]; then
-    FINAL_MOE_MODE="$p_mode"
-    FINAL_N_CPU_MOE="$p_ncmoe"
-    FINAL_MOE_CACHE_MIB="$p_cache"
-    START_OK=1
-    break
+  start_polystrata_server
+  wait_for_server "polystrata:${POLYSTRATA_DRAFTER}:basinkv" || {
+    tail -n 50 "$SERVER_LOG" 2>/dev/null || true
+    tail -n 30 "$POLY_ENGINE_LOG" 2>/dev/null || true
+    fail "PolyStrata server did not become healthy; see server.log and strata-engine.log."
+  }
+  FINAL_MOE_MODE="polystrata-basinkv"
+  FINAL_N_CPU_MOE=0
+  FINAL_MOE_CACHE_MIB=0
+  ENGRAM_PREWARM_STATUS="not-applicable"
+  if [ "$POLYSTRATA_DRAFTER" = "none" ]; then
+    ENABLE_MTP=0
+  else
+    ENABLE_MTP=1
   fi
-  echo "[backend] start attempt ($prof) did not become healthy (rc=$rc)"
-  tail -n 30 "$SERVER_LOG" 2>/dev/null || true
-  if grep -q 'invalid argument\|unknown argument\|error: invalid argument' "$SERVER_LOG" 2>/dev/null; then
-    fail "llama-server rejected a launch argument; see server.log."
+else
+  write_status "running" "backend" "0.03" "Preparing Route-B llama-server launch..."
+  select_launch_profiles
+
+  START_OK=0
+  for prof in "${PROFILES[@]}"; do
+    IFS=':' read -r p_mode p_ncmoe p_cache <<<"$prof"
+    kill_server_if_any
+    : > "$SERVER_LOG"
+    start_once "$p_mode" "$p_ncmoe" "$p_cache"
+    wait_for_server "${p_mode}:${p_ncmoe}:${p_cache}"
+    rc=$?
+    if [ "$rc" = "0" ]; then
+      FINAL_MOE_MODE="$p_mode"
+      FINAL_N_CPU_MOE="$p_ncmoe"
+      FINAL_MOE_CACHE_MIB="$p_cache"
+      START_OK=1
+      break
+    fi
+    echo "[backend] start attempt ($prof) did not become healthy (rc=$rc)"
+    tail -n 30 "$SERVER_LOG" 2>/dev/null || true
+    if grep -q 'invalid argument\|unknown argument\|error: invalid argument' "$SERVER_LOG" 2>/dev/null; then
+      fail "llama-server rejected a launch argument; see server.log."
+    fi
+    kill_server_if_any
+    sleep 5
+  done
+  if [ "$START_OK" != "1" ]; then
+    fail "llama-server did not become healthy at any profile tried: ${PROFILES[*]}."
   fi
-  kill_server_if_any
-  sleep 5
-done
-if [ "$START_OK" != "1" ]; then
-  fail "llama-server did not become healthy at any profile tried: ${PROFILES[*]}."
 fi
 
 MODEL_ID=$(python3 - "$API_PORT" "$RUN_DIR/api-key" <<'PY' 2>/dev/null || echo "$ALIAS"
@@ -1640,31 +2012,52 @@ except Exception:
 PY
 )
 [ -n "$MODEL_ID" ] || MODEL_ID="$ALIAS"
-echo "[backend] Healthy; model id: $MODEL_ID; profile=${FINAL_MOE_MODE} ncmoe=${FINAL_N_CPU_MOE} cache=${FINAL_MOE_CACHE_MIB} MiB"
-write_status "running" "backend" "1.0" "llama-server healthy (${FINAL_MOE_MODE}, ncmoe=${FINAL_N_CPU_MOE}, cache=${FINAL_MOE_CACHE_MIB} MiB)"
-
-start_engram_prewarm
+if [ "$ENGINE" = "polystrata" ]; then
+  echo "[backend] Healthy (PolyStrata); model id: $MODEL_ID; basinkv=true; drafter=$POLYSTRATA_DRAFTER"
+  write_status "running" "backend" "1.0" "PolyStrata healthy (model=$MODEL_ID, basinkv=true, drafter=$POLYSTRATA_DRAFTER)"
+else
+  echo "[backend] Healthy (llama-cpp); model id: $MODEL_ID; profile=${FINAL_MOE_MODE} ncmoe=${FINAL_N_CPU_MOE} cache=${FINAL_MOE_CACHE_MIB} MiB"
+  write_status "running" "backend" "1.0" "llama-server healthy (${FINAL_MOE_MODE}, ncmoe=${FINAL_N_CPU_MOE}, cache=${FINAL_MOE_CACHE_MIB} MiB)"
+  start_engram_prewarm
+fi
 
 # ---------- Stage 5: warm-up and ready ----------
-write_status "running" "warmup" "0.25" "Sending a real Chinese + coding warm-up request with reasoning_effort=low..."
-if ! python3 - "$API_PORT" "$RUN_DIR/warmup.json" "$RUN_DIR/api-key" <<'PY' >"$RUN_DIR/warmup.log" 2>&1
+write_status "running" "warmup" "0.25" "Verifying /health, /v1/models auth, and warm-up completion ($ENGINE)..."
+if ! verify_local_api_auth; then
+  cat "$RUN_DIR/local-api-verify.log" 2>/dev/null || true
+  fail "Local API authentication/model check failed during warmup."
+fi
+if ! python3 - "$API_PORT" "$RUN_DIR/warmup.json" "$RUN_DIR/api-key" "$ENGINE" "$ALIAS" <<'PY' >"$RUN_DIR/warmup.log" 2>&1
 import json, sys, urllib.request
-port, out_path, key_path = sys.argv[1:4]
+port, out_path, key_path, engine, alias = sys.argv[1:6]
 api_key = open(key_path, encoding="ascii").read()
-payload = {
-    "model": "Qwen4-35B-A3B",
-    "messages": [{"role": "user", "content": "请用中文简明解释什么是 KV cache，然后写一个 Python 函数 quicksum(n)，返回 1 到 n 的和。"}],
-    "max_tokens": 220,
-    "temperature": 1.0,
-    "top_p": 0.95,
-    "top_k": 20,
-    "min_p": 0.0,
-    "reasoning_effort": "low",
-}
+if engine == "polystrata":
+    with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/status", headers={"Authorization": "Bearer " + api_key}), timeout=10) as r:
+        st = json.load(r)
+    if not st.get("loaded"):
+        raise SystemExit(f"/v1/status reports loaded={st.get('loaded')!r}")
+    payload = {
+        "model": alias,
+        "messages": [{"role": "user", "content": "请用中文简明解释什么是 KV cache，然后写一个 Python 函数 quicksum(n)，返回 1 到 n 的和。"}],
+        "max_tokens": 256,
+        "temperature": 0.0,
+        "reasoning_effort": "off",
+    }
+else:
+    payload = {
+        "model": alias,
+        "messages": [{"role": "user", "content": "请用中文简明解释什么是 KV cache，然后写一个 Python 函数 quicksum(n)，返回 1 到 n 的和。"}],
+        "max_tokens": 220,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "reasoning_effort": "low",
+    }
 req = urllib.request.Request(
     f"http://127.0.0.1:{port}/v1/chat/completions",
     data=json.dumps(payload).encode(),
-    headers={"Content-Type": "application/json", "Authorization": "Bearer "+api_key},
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
     method="POST",
 )
 with urllib.request.urlopen(req, timeout=900) as r:
@@ -1673,7 +2066,7 @@ with open(out_path, "w", encoding="utf-8") as f:
     json.dump(data, f, ensure_ascii=False, indent=2)
 text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
 timings = data.get("timings") or {}
-print(json.dumps({"chars": len(text), "timings": timings, "prefix": text[:240]}, ensure_ascii=False, indent=2))
+print(json.dumps({"engine": engine, "chars": len(text), "timings": timings, "prefix": text[:240]}, ensure_ascii=False, indent=2))
 if not text.strip():
     raise SystemExit("empty warm-up completion")
 PY
@@ -1692,12 +2085,17 @@ try:
 except Exception: print(0)
 PY
 )
-NCTX_SLOT=$(python3 - "$API_PORT" "$RUN_DIR/api-key" <<'PY' 2>/dev/null || echo ""
+NCTX_SLOT=$(python3 - "$API_PORT" "$RUN_DIR/api-key" "$ENGINE" <<'PY' 2>/dev/null || echo ""
 import json,sys,urllib.request
+port, key_path, engine = sys.argv[1:4]
 try:
- key=open(sys.argv[2], encoding="ascii").read()
- with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/props",headers={"Authorization":"Bearer "+key}),timeout=5) as r: d=json.load(r)
- print((d.get('default_generation_settings') or {}).get('n_ctx') or "")
+ key=open(key_path, encoding="ascii").read()
+ if engine == "polystrata":
+  with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/status",headers={"Authorization":"Bearer "+key}),timeout=5) as r: d=json.load(r)
+  print((d.get('context') or {}).get('native') or d.get('cache_max_tokens') or "")
+ else:
+  with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/props",headers={"Authorization":"Bearer "+key}),timeout=5) as r: d=json.load(r)
+  print((d.get('default_generation_settings') or {}).get('n_ctx') or "")
 except Exception: print("")
 PY
 )
@@ -1918,9 +2316,9 @@ wait_for_tunnel_registration() {
 }
 
 verify_local_api_auth() {
-  python3 - "$API_PORT" "$RUN_DIR/api-key" <<'PY' >"$RUN_DIR/local-api-verify.log" 2>&1
+  python3 - "$API_PORT" "$RUN_DIR/api-key" "$ALIAS" <<'PY' >"$RUN_DIR/local-api-verify.log" 2>&1
 import json, sys, time, urllib.error, urllib.request
-port, key_path = sys.argv[1:3]
+port, key_path, alias = sys.argv[1:4]
 key = open(key_path, encoding="ascii").read()
 base = f"http://127.0.0.1:{port}"
 ua = "curl/8.5.0"
@@ -1940,10 +2338,12 @@ for _ in range(10):
                 )
                 with opener.open(auth_req, timeout=8) as r:
                     body = json.load(r)
-                    if r.status == 200 and body.get("data"):
-                        print("LOCAL_API_AUTH_OK", base)
+                    data = body.get("data") or []
+                    ids = [m.get("id") for m in data if isinstance(m, dict)]
+                    if r.status == 200 and alias in ids:
+                        print("LOCAL_API_AUTH_OK", base, ids)
                         raise SystemExit(0)
-                    last_err = f"local authenticated probe returned HTTP {r.status} without a model list"
+                    last_err = f"local authenticated probe returned HTTP {r.status} with models={ids!r} (expected {alias!r})"
             else:
                 last_err = f"local unauthenticated probe expected 401, got {e.code}"
     except SystemExit:
@@ -2038,8 +2438,8 @@ assess_tunnel_candidate() {
   cat "$RUN_DIR/tunnel-verify.log" 2>/dev/null || true
   if kill -0 "$TUNNEL_PID" 2>/dev/null && tunnel_registration_seen; then
     TUNNEL_SELF_VERIFIED=0
-    echo "[tunnel] WARNING: the Colab VM could not self-verify the public tunnel within the retry window, but cloudflared is alive, $TUNNEL_MODE URL ($url) is ready, and the tunnel connection is registered; publishing ready instead of killing the healthy llama-server."
-    write_status "running" "tunnel" "0.95" "cloudflared is registered; public self-check is inconclusive, publishing API without killing llama-server"
+    echo "[tunnel] WARNING: the Colab VM could not self-verify the public tunnel within the retry window, but cloudflared is alive, $TUNNEL_MODE URL ($url) is ready, and the tunnel connection is registered; publishing ready instead of killing the healthy inference server."
+    write_status "running" "tunnel" "0.95" "cloudflared is registered; public self-check is inconclusive, publishing API without killing server"
     return 0
   fi
   echo "[tunnel] warning: cloudflared exited or lost registration while public verification was running."
@@ -2112,15 +2512,19 @@ open_verified_tunnel() {
 }
 
 build_outputs_json() {
-  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$MODEL_SOURCE" "$VERIFY_SHA256" "$TUNNEL_SELF_VERIFIED" "$TUNNEL_MODE" "$ENGRAM_PREWARM_STATUS" <<'PY'
+  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$MODEL_SOURCE" "$VERIFY_SHA256" "$TUNNEL_SELF_VERIFIED" "$TUNNEL_MODE" "$ENGRAM_PREWARM_STATUS" "$ENGINE" "$POLYSTRATA_DRAFTER" <<'PY'
 import json,sys
 (pub_api,pub_url,model,key_path,key_source,key_persisted,gpu,total,used,mem,cache,drive_connected,build_mode,cloudflared_source,
- quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,model_source,verify_sha256,tunnel_self_verified,tunnel_mode,engram_prewarm)=sys.argv[1:]
+ quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,model_source,verify_sha256,tunnel_self_verified,tunnel_mode,engram_prewarm,engine,drafter)=sys.argv[1:]
 key=open(key_path, encoding="ascii").read()
 show_key = key_source != "user-input"
 nctx_i=int(float(nctx_total)); par_i=int(parallel); slot_i=int(float(nctx_slot))
 n_cpu_i=int(n_cpu_moe)
+full_gpu = (engine == "polystrata" and quant == "UD-IQ4_XS") or (moe_mode == "ncmoe" and n_cpu_i == 0)
 print(json.dumps({
+ "engine": engine,
+ "polystrata_drafter": drafter if engine == "polystrata" else "none",
+ "basinkv_enabled": engine == "polystrata",
  "public_api_base": pub_api,
  "public_web_ui": pub_url,
  "model_id": model,
@@ -2146,8 +2550,8 @@ print(json.dumps({
  "moe_mode": moe_mode,
  "n_cpu_moe": n_cpu_i,
  "moe_cache_mib": int(moe),
- "full_gpu_layers": (moe_mode == "ncmoe" and n_cpu_i == 0),
- "engram_quant": engram,
+ "full_gpu_layers": full_gpu,
+ "engram_quant": engram if engine == "llama-cpp" else "ple-shard2",
  "engram_prewarm": engram_prewarm,
  "mtp_enabled": mtp == "1",
  "vision_enabled": vision == "1",
@@ -2160,7 +2564,7 @@ publish_ready_status() {
   local note="${1:-ready}"
   GPU_USED=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9' || echo "$GPU_USED")
   OUTPUTS_JSON=$(build_outputs_json "$PUBLIC_API_BASE" "$PUBLIC_URL")
-  write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($QUANT) ${note}: ${PUBLIC_API_BASE} (${TPS} tok/s, per-slot ctx ${NCTX_SLOT}, np=${PARALLEL}, tunnel=${TUNNEL_MODE})" "$OUTPUTS_JSON"
+  write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($ENGINE, $QUANT) ${note}: ${PUBLIC_API_BASE} (${TPS} tok/s, ctx ${NCTX_SLOT}, tunnel=${TUNNEL_MODE})" "$OUTPUTS_JSON"
 }
 
 keep_colab_jupyter_alive() {
@@ -2183,6 +2587,30 @@ except Exception:
 PY
 }
 
+polystrata_busy() {
+  python3 - "$API_PORT" "$RUN_DIR/api-key" <<'PY' >/dev/null 2>&1
+import json,sys,urllib.request
+try:
+    key=open(sys.argv[2], encoding="ascii").read()
+    req=urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/v1/status",headers={"Authorization":"Bearer "+key})
+    with urllib.request.urlopen(req,timeout=5) as r:
+        st=json.load(r)
+    act=st.get("activity") if isinstance(st,dict) else None
+    in_flight=int((act or {}).get("in_flight") or 0)
+    sys.exit(0 if in_flight > 0 else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+server_busy() {
+  if [ "$ENGINE" = "polystrata" ]; then
+    polystrata_busy
+  else
+    slots_busy
+  fi
+}
+
 restart_tunnel_if_needed() {
   if [ -n "${TUNNEL_PID:-}" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
     return 0
@@ -2191,10 +2619,10 @@ restart_tunnel_if_needed() {
   [ "$now" -lt "$TUNNEL_RETRY_AFTER" ] && return 0
   if [ "$TUNNEL_RECONNECTING" = "0" ]; then
     TUNNEL_RECONNECTING=1
-    echo "[tunnel] cloudflared exited; llama-server stays loaded while the tunnel reconnects ($TUNNEL_MODE)."
+    echo "[tunnel] cloudflared exited; $ENGINE server stays loaded while the tunnel reconnects ($TUNNEL_MODE)."
     local reconnect_outputs="${OUTPUTS_JSON-}"
     [ -n "$reconnect_outputs" ] || reconnect_outputs='{}'
-    write_status "ready" "tunnel" "1.0" "llama-server is healthy; Cloudflare $TUNNEL_MODE reconnecting" "$reconnect_outputs"
+    write_status "ready" "tunnel" "1.0" "$ENGINE server is healthy; Cloudflare $TUNNEL_MODE reconnecting" "$reconnect_outputs"
   fi
   if start_tunnel_process "$TUNNEL_MODE"; then
     local url=""
@@ -2238,12 +2666,13 @@ restart_tunnel_if_needed() {
 }
 
 if [ "${QWEN4_SOURCE_ONLY:-0}" != "1" ]; then
-open_verified_tunnel || fail "Could not establish a Cloudflare tunnel after 3 attempts; llama-server itself is healthy locally."
+open_verified_tunnel || fail "Could not establish a Cloudflare tunnel after 3 attempts; the local $ENGINE server is healthy."
 if [ "$TUNNEL_SELF_VERIFIED" = "1" ]; then
   publish_ready_status "ready"
 else
   publish_ready_status "ready (public tunnel self-check inconclusive)"
 fi
+echo "[ready] Engine:                 $ENGINE (drafter=$POLYSTRATA_DRAFTER)"
 echo "[ready] Public OpenAI API Base: $PUBLIC_API_BASE"
 echo "[ready] Public Web Chat UI:     $PUBLIC_URL"
 echo "[ready] Tunnel mode:            $TUNNEL_MODE"
@@ -2265,7 +2694,7 @@ while true; do
   sleep 15
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     tail -n 30 "$SERVER_LOG" 2>/dev/null || true
-    fail "llama-server exited unexpectedly."
+    fail "$ENGINE server exited unexpectedly."
   fi
   restart_tunnel_if_needed
   now_ka=$(date +%s)
@@ -2273,7 +2702,7 @@ while true; do
     keep_colab_jupyter_alive
     LAST_JUPYTER_KEEPALIVE=$now_ka
   fi
-  if slots_busy; then
+  if server_busy; then
     touch_heartbeat
   fi
 done

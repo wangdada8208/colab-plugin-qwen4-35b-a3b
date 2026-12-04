@@ -1,20 +1,44 @@
 api = 1
 id = "qwen4-35b-a3b"
-version = "0.5.0"
+version = "0.6.0"
 needs = ["hf_token", "drive"]
 
 [name]
-en = "Qwen4-35B-A3B 128K Full-GPU (L4, up to 256K)"
-zh-CN = "Qwen4-35B-A3B 128K 全层显存（L4 + 云盘缓存，最高 256K）"
+en = "Qwen4-35B-A3B PolyStrata 256K (L4, BasinKV + MTP)"
+zh-CN = "Qwen4-35B-A3B PolyStrata 256K（L4 默认极速引擎，兼容 llama.cpp）"
 
 [description]
-en = "Run unsloth/Qwen4-35B-A3B-GGUF on a Colab L4: defaults to 128K context with all 40/40 MoE layers pinned in L4 VRAM (zero CPU MoE offload, fastest prefill and decode), switchable up to 256K (-ncmoe 3 + 512 MiB cache). Includes Q8 KV cache, Engram offload with automatic background OS page-cache prewarm, Colab ~20m idle-reclaim keepalive, optional vision and optional MTP."
-zh-CN = "在 Colab L4 上运行 unsloth/Qwen4-35B-A3B-GGUF：默认 128K 上下文自动将全部 40/40 层 MoE 驻留 L4 显存（零 CPU 卸载、预填充与生成最快），最高可调至 256K（-ncmoe 3 + 512 MiB 缓存）。内置 Q8 KV 缓存、Engram 后台页缓存预热、Colab 防 20 分钟掉线保活、可选视觉与可选 MTP。"
+en = "Run unsloth/Qwen4-35B-A3B-GGUF on a Colab L4 with dual-engine support. Defaults to PolyStrata (strata-poly CUDA 13 prebuilt, zero compile) + BasinKV + embedded MTP at 256K context: 100% of routed experts stay in L4 VRAM (~92.6 tok/s short, ~85.6-87.3 tok/s at 64K-128K, 256K NIAH 100% PASS) with OpenAI/Anthropic/Tool Calling APIs under model ID Qwen4-35B-A3B. Switch engine=llama-cpp for the v0.5.0 llama.cpp backend (128K full-GPU / 256K Route-B + Engram)."
+zh-CN = "在 Colab L4 上运行 unsloth/Qwen4-35B-A3B-GGUF（双引擎支持）。默认使用 PolyStrata（官方预编译 CUDA 13 零编译）+ BasinKV + 内置 MTP，原生 256K 上下文下 100% 路由专家常驻 L4 显存（短文 92.6 tok/s、64K–128K 达 85.6–87.3 tok/s、256K 大海捞针 100% 通过），完整兼容 OpenAI/Anthropic/Tool Calling 且模型名锁定为 Qwen4-35B-A3B；也可切到 engine=llama-cpp 使用 v0.5.0 的 llama.cpp 后端。"
 
 [provision]
 accelerator = "L4"
 min_vram_mib = 22000
 high_mem = false
+
+[[inputs]]
+id = "engine"
+type = "select"
+options = ["polystrata", "llama-cpp"]
+default = "polystrata"
+[inputs.label]
+en = "Inference engine"
+zh-CN = "推理引擎"
+[inputs.help]
+en = "polystrata (default, fastest): prebuilt CUDA 13 strata-poly (zero compile) with BasinKV (204 MiB GPU KV at 256K) + embedded MTP, pinning 100% of UD-IQ4_XS experts in L4 VRAM (~92.6 tok/s short, ~85.6-87.3 tok/s at 64K-128K, 32 GB 2-shard download). llama-cpp: v0.5.0 llama.cpp backend (128K 40/40 full-GPU or 256K -ncmoe 3 + 512 MiB, Engram offload, -np parallel slots)."
+zh-CN = "polystrata（默认最快）：官方预编译 CUDA 13 strata-poly（零编译）+ BasinKV（256K 仅占 204 MiB 显存）+ 内置 MTP，UD-IQ4_XS 100% 路由专家常驻 L4 显存（短文 92.6 tok/s、64K–128K 85.6–87.3 tok/s，只需拉 32 GB 双分片）。llama-cpp：保留 v0.5.0 llama.cpp 后端（128K 全层显存或 256K -ncmoe 3 + 512 MiB、Engram 卸载、-np 并发槽位）。"
+
+[[inputs]]
+id = "polystrata_drafter"
+type = "select"
+options = ["mtp", "dflash2", "none"]
+default = "mtp"
+[inputs.label]
+en = "PolyStrata speculative drafter"
+zh-CN = "PolyStrata 投机解码器"
+[inputs.help]
+en = "Used when engine=polystrata. mtp (default): built-in blk.40 MTP (fastest at 64K-128K at 85.6-87.3 tok/s, 20.5s load, saves 790 MB download). dflash2: external RadixArk/Qwen4-35B-A3B-Dflash2 (~91.2 tok/s short, ~63-67 tok/s 64K-256K). none: passes --no-draft (prompt-lookup only, ~72-74 tok/s, 14s load)."
+zh-CN = "仅在 engine=polystrata 时生效。mtp（默认）：内置 blk.40 MTP（64K–128K 最快 85.6–87.3 tok/s，20.5 秒启动，省去 790 MB 下载）；dflash2：外挂 RadixArk/Qwen4-35B-A3B-Dflash2（短文 91.2 tok/s，长文 63–67 tok/s）；none：传 --no-draft（仅保留后缀匹配，约 72–74 tok/s，14 秒启动）。"
 
 [[inputs]]
 id = "cache_dir"
@@ -25,8 +49,8 @@ default = "Qwen4-35B-A3B-Cache"
 en = "Google Drive cache folder"
 zh-CN = "Google 云端硬盘缓存文件夹"
 [inputs.help]
-en = "Folder under MyDrive containing the model files, Engram table, mmproj, llama-server-l4-sm89.tar.zst, cloudflared, the reusable .api_key, and optional .cf_tunnel_token + .cf_tunnel_url for a fixed-domain Cloudflare named tunnel. Connect Google Drive to skip compilation, reuse cloudflared and the fixed key/domain in seconds, and provide an emergency model fallback; choose model_source=drive if you prefer Drive as the primary model source."
-zh-CN = "MyDrive 下存放模型、Engram 表、mmproj、llama-server-l4-sm89.tar.zst、cloudflared、可复用 .api_key 以及可选固定域名命名隧道配置（.cf_tunnel_token + .cf_tunnel_url）的文件夹。连接云盘后可跳过编译、秒级复用 cloudflared 和固定密钥/域名，并作为模型直拉失败时的应急恢复；若希望优先从云盘拷贝模型，请选择 model_source=drive。"
+en = "Folder under MyDrive containing cached model files, engine archives (strata-poly-linux-x64-cuda13-*.tar.gz / llama-server-l4-sm89.tar.zst), cloudflared, the reusable .api_key, and optional .cf_tunnel_token + .cf_tunnel_url for a fixed-domain Cloudflare named tunnel. Connect Google Drive to reuse binaries, cloudflared, and your fixed key/domain in seconds."
+zh-CN = "MyDrive 下存放模型缓存、推理引擎预编译包（strata-poly / llama-server）、cloudflared、可复用 .api_key 以及可选固定域名命名隧道配置（.cf_tunnel_token + .cf_tunnel_url）的文件夹。连接云盘后可秒级复用引擎程序、cloudflared 和固定密钥/域名。"
 
 [[inputs]]
 id = "model_source"
@@ -37,8 +61,8 @@ default = "hf-fast"
 en = "Model loading method"
 zh-CN = "模型加载方式"
 [inputs.help]
-en = "hf-fast (default, fastest): the precompiled llama-server, cloudflared and persistent .api_key are still read from Google Drive in seconds, but the 40 GB model files are pulled directly from Hugging Face with aria2 using 2 parallel files x 16 connections. If direct download fails and a complete Drive cache exists, it automatically falls back to a 2-worker Drive restore. The 40 GB model files are never written back to Drive in this mode. drive: prefer copying model files from the Drive cache to local SSD, also with 2 parallel workers."
-zh-CN = "hf-fast（默认最快）：预编译 llama-server、cloudflared 和持久化 .api_key 仍从云盘秒读（跳过编译并固定密钥），40 GB 模型改由 Hugging Face 通过 aria2 以 2 个文件并发 x 16 连接直拉；若直拉失败且云盘缓存完整，会自动降级为 2 路并发云盘恢复。此模式绝不把 40 GB 模型回写进云盘。drive：优先把云盘缓存模型拷贝到本地 SSD，同样使用 2 路并发。"
+en = "hf-fast (default, fastest): binaries, cloudflared, and persistent .api_key are still read from Google Drive in seconds, while model shards (~32 GB for PolyStrata UD-IQ4_XS, ~40 GB for llama-cpp) are pulled directly from Hugging Face with aria2 (2 parallel files x 16 connections). Falls back to Drive if direct download fails; never writes model shards back to Drive. drive: prefer copying model files from Drive cache to local SSD with 2 parallel workers."
+zh-CN = "hf-fast（默认最快）：预编译程序、cloudflared 和持久化 .api_key 仍从云盘秒读，模型分片（PolyStrata UD-IQ4_XS 仅 32 GB，llama-cpp 约 40 GB）改由 Hugging Face 通过 aria2（2 文件并发 x 16 连接）直拉；若直拉失败且云盘完整则自动降级恢复，不回写模型进云盘。drive：优先从云盘双路并发拷贝模型到本地 SSD。"
 
 [[inputs]]
 id = "verify_sha256"
@@ -49,8 +73,8 @@ default = false
 en = "Full SHA-256 verification"
 zh-CN = "完整 SHA-256 校验"
 [inputs.help]
-en = "Off by default: downloads and copies verify exact byte counts (MODEL_SIZE, ENGRAM_Q8_SIZE and MMPROJ_SIZE), which is reliable over HTTPS/TLS and saves about 1.5-2 minutes of local CPU hashing for 40 GB. Turn on only when you want full byte-by-byte SHA-256 verification."
-zh-CN = "默认关闭：下载和拷贝后校验精确字节数（MODEL_SIZE、ENGRAM_Q8_SIZE、MMPROJ_SIZE）；HTTPS/TLS 传输下已经足够可靠，可省去 40 GB 本地 CPU 计算 SHA-256 的约 1.5~2 分钟。只有需要逐字节完整 SHA-256 校验时才打开。"
+en = "Off by default: downloads and copies verify exact byte counts, which is reliable over HTTPS/TLS and saves ~1.5 minutes of local CPU hashing for 32-40 GB. Turn on for full byte-by-byte SHA-256 verification of model weights (engine release archives are always SHA-256 verified)."
+zh-CN = "默认关闭：模型权重在下载和拷贝后校验精确字节数，HTTPS/TLS 下已足够可靠并可省去约 1.5 分钟本地 CPU 算力；仅需要逐字节校验权重时开启（PolyStrata 预编译引擎包始终校验 SHA-256）。"
 
 [[inputs]]
 id = "quant"
@@ -61,21 +85,21 @@ default = "UD-IQ4_XS"
 en = "Model quantisation"
 zh-CN = "主模型量化精度"
 [inputs.help]
-en = "UD-IQ4_XS (19.11 GiB) puts all 40/40 layers in L4 VRAM at the default 128K context (or 37/40 layers at 256K with 51.2 tok/s); UD-Q4_K_XL (23.02 GiB) is higher precision at ~25.5 tok/s."
-zh-CN = "UD-IQ4_XS（19.11 GiB）在默认 128K 下可将全部 40/40 层驻留 L4 显存（256K 下驻留 37/40 层，51.2 tok/s）；UD-Q4_K_XL（23.02 GiB）为更高精度档（约 25.5 tok/s）。"
+en = "UD-IQ4_XS (32.0 GB 2-shard for PolyStrata; 100% routed experts pinned in L4 VRAM with BasinKV at 92.6 tok/s). UD-Q4_K_XL (36.2 GB 2-shard) is higher precision but exceeds L4 VRAM for full expert residency."
+zh-CN = "UD-IQ4_XS（PolyStrata 双分片共 32.0 GB，配合 BasinKV 实现 100% 路由专家常驻 L4 显存，实测 92.6 tok/s）；UD-Q4_K_XL（36.2 GB）精度更高但超过 L4 全常驻容量。"
 
 [[inputs]]
 id = "context_size"
 type = "number"
-default = 131072
+default = 262144
 min = 8192
 max = 1048576
 [inputs.label]
 en = "Context size"
 zh-CN = "总上下文长度"
 [inputs.help]
-en = "Defaults to 131072 tokens (128K), which fits all 40/40 MoE layers in L4 VRAM (no -ncmoe offload, fastest). Set to 262144 (256K) to switch back to 256K with -ncmoe 3 + 512 MiB cache; shared across parallel slots."
-zh-CN = "默认 131072 tokens（128K），自动全 40/40 层进 L4 显存、零 CPU 卸载最快；也可手动调到 262144 切回 256K + -ncmoe 3。按并发槽位数均分给每路独立 KV 缓存。"
+en = "Defaults to 262144 tokens (256K). With PolyStrata + BasinKV, 256K takes only ~204 MiB GPU KV and keeps 100% of UD-IQ4_XS experts in VRAM. When using engine=llama-cpp, 262144 automatically selects Route-B (-ncmoe 3 + 512 MiB, 51.2 tok/s), or set 131072 for 40/40 full-GPU layers."
+zh-CN = "默认 262144 tokens（256K）。在 PolyStrata + BasinKV 下 256K 仅占约 204 MiB 显存，100% 专家仍常驻显存；若切到 engine=llama-cpp，262144 自动走 Route-B（-ncmoe 3 + 512 MiB，51.2 tok/s），调至 131072 则自动全 40 层进显存。"
 
 [[inputs]]
 id = "parallel"
@@ -86,8 +110,8 @@ default = "1"
 en = "Parallel slots (-np)"
 zh-CN = "并发槽位数（-np）"
 [inputs.help]
-en = "1 = single Agent gets the full configured context (128K full-GPU default, or 256K); 2 = two Agents split the context into two independent KV caches (avoids thrashing); 4 = four independent slots."
-zh-CN = "1 = 单 Agent 独占全部上下文（默认 128K 全层显存，最高可设 256K）；2 = 双 Agent 各自保独立 KV 缓存防互相冲刷；4 = 四路并发槽位。"
+en = "1 = single sequence (required for PolyStrata --basinkv; server queues concurrent requests in FIFO order). 2 or 4 splits context into independent KV caches for engine=llama-cpp (automatically kept at 1 on PolyStrata --basinkv)."
+zh-CN = "1 = 单序列独占全量上下文（PolyStrata --basinkv 固定单序列 FIFO 排队处理）；2 或 4 仅在 engine=llama-cpp 下按槽位均分独立 KV 缓存（PolyStrata --basinkv 下自动保持为 1）。"
 
 [[inputs]]
 id = "moe_mode"
@@ -95,11 +119,11 @@ type = "select"
 options = ["auto", "ncmoe", "cmoe"]
 default = "auto"
 [inputs.label]
-en = "MoE offload strategy"
-zh-CN = "MoE 卸载策略"
+en = "MoE offload strategy (llama-cpp)"
+zh-CN = "MoE 卸载策略（仅 llama-cpp）"
 [inputs.help]
-en = "auto picks the fastest L4-validated profile: at <= 128K with UD-IQ4_XS text it pins all 40/40 layers in VRAM (no -ncmoe/-cmoe offload), or -ncmoe 2 for vision; at 256K it uses -ncmoe 3 + 512 MiB cache (text) or -ncmoe 5 (vision); UD-Q4_K_XL uses -cmoe 13000. Choose ncmoe or cmoe to override manually."
-zh-CN = "auto 按上下文与开关自动匹配实测最优方案：UD-IQ4_XS 在 <= 128K 纯文本自动全 40 层进显存（零卸载），开视觉用 -ncmoe 2；256K 自动切回 -ncmoe 3 + 512 MiB 缓存（视觉用 -ncmoe 5）；UD-Q4_K_XL 用 -cmoe 13000。可选 ncmoe 或 cmoe 手动指定。"
+en = "Applies to engine=llama-cpp only. auto selects 40/40 full-GPU at <= 128K or -ncmoe 3 + 512 MiB at 256K for UD-IQ4_XS (-ncmoe 2 / -ncmoe 5 with vision), and -cmoe 13000 for UD-Q4_K_XL."
+zh-CN = "仅在 engine=llama-cpp 时生效。auto 在 UD-IQ4_XS <= 128K 自动全 40 层进显存，256K 自动用 -ncmoe 3 + 512 MiB（开视觉用 -ncmoe 2 / -ncmoe 5），UD-Q4_K_XL 用 -cmoe 13000。"
 
 [[inputs]]
 id = "n_cpu_moe"
@@ -108,11 +132,11 @@ default = 3
 min = 0
 max = 40
 [inputs.label]
-en = "CPU MoE layer count (-ncmoe, manual mode)"
-zh-CN = "CPU MoE 层数（-ncmoe，手动模式）"
+en = "CPU MoE layer count (-ncmoe, llama-cpp manual)"
+zh-CN = "CPU MoE 层数（仅 llama-cpp 手动模式）"
 [inputs.help]
-en = "Used when moe_mode=ncmoe. 0 pins all 40/40 layers in L4 VRAM (no -ncmoe flag passed); N > 0 keeps the first N layers' MoE experts on CPU and pins the rest in L4 VRAM."
-zh-CN = "当 moe_mode=ncmoe 时生效：设为 0 则全部 40/40 层驻留 L4 显存（不传卸载参数）；N > 0 时将前 N 层 MoE 专家留在 CPU，其余层全量静态驻留 L4 显存。"
+en = "Applies when engine=llama-cpp and moe_mode=ncmoe. 0 pins all 40/40 layers in L4 VRAM; N > 0 leaves the first N layers' MoE experts on CPU."
+zh-CN = "仅在 engine=llama-cpp 且 moe_mode=ncmoe 时生效：0 为全 40/40 层驻留 L4 显存；N > 0 将前 N 层 MoE 专家留在 CPU。"
 
 [[inputs]]
 id = "moe_cache_mib"
@@ -121,11 +145,11 @@ default = 512
 min = 0
 max = 20000
 [inputs.label]
-en = "MoE expert GPU cache (MiB)"
-zh-CN = "MoE 专家显存热缓存（MiB）"
+en = "MoE expert GPU cache (MiB, llama-cpp)"
+zh-CN = "MoE 专家显存热缓存（MiB，仅 llama-cpp）"
 [inputs.help]
-en = "In auto mode, 128K full-GPU needs 0 cache; 256K UD-IQ4_XS text uses 512 MiB on top of -ncmoe 3 (or 13000 MiB for UD-Q4_K_XL -cmoe). In manual ncmoe/cmoe mode, this exact value is used (ignored when n_cpu_moe=0)."
-zh-CN = "auto 模式下 128K 全层进显存无需热缓存；256K UD-IQ4_XS 纯文本（-ncmoe 3）分配 512 MiB 专家热缓存（UD-Q4_K_XL -cmoe 模式用 13000 MiB）。手动模式按此值执行（n_cpu_moe=0 时自动忽略）。"
+en = "Applies to engine=llama-cpp only. In auto mode, 128K full-GPU uses 0 cache; 256K UD-IQ4_XS uses 512 MiB (-ncmoe 3); UD-Q4_K_XL uses 13000 MiB (-cmoe)."
+zh-CN = "仅在 engine=llama-cpp 时生效。auto 下 128K 全层显存为 0，256K UD-IQ4_XS（-ncmoe 3）分配 512 MiB，UD-Q4_K_XL 用 13000 MiB。"
 
 [[inputs]]
 id = "engram_quant"
@@ -133,11 +157,11 @@ type = "select"
 options = ["Q8_0", "IQ4_NL"]
 default = "Q8_0"
 [inputs.label]
-en = "Engram table quantisation"
-zh-CN = "Engram 查表层量化"
+en = "Engram table quantisation (llama-cpp)"
+zh-CN = "Engram 查表层量化（仅 llama-cpp）"
 [inputs.help]
-en = "Q8_0 is higher quality and uses about 20.3 GiB of host memory or lazy mmap; IQ4_NL is smaller at about 10.7 GiB."
-zh-CN = "Q8_0 质量更高，约 20.3 GiB（可 lazy mmap 按需读取）；IQ4_NL 更小，约 10.7 GiB。"
+en = "Applies to engine=llama-cpp only (PolyStrata reads the native 2-shard GGUF PLE table directly). Q8_0 (~20.3 GiB) or IQ4_NL (~10.7 GiB)."
+zh-CN = "仅在 engine=llama-cpp 时生效（PolyStrata 直接读取原生 2 分片 GGUF 中的 PLE 表）。可选 Q8_0（约 20.3 GiB）或 IQ4_NL（约 10.7 GiB）。"
 
 [[inputs]]
 id = "enable_vision"
@@ -148,8 +172,8 @@ default = false
 en = "Enable vision encoder"
 zh-CN = "启用视觉编码器"
 [inputs.help]
-en = "Loads mmproj-BF16.gguf for image inputs. Off by default for 40/40 full-GPU text speed at 128K (or 51.2 tok/s at 256K); when enabled with UD-IQ4_XS, auto mode tries -ncmoe 2 at <= 128K (or -ncmoe 5 at 256K)."
-zh-CN = "加载 mmproj-BF16.gguf 以支持图片输入。默认关闭以获得 128K 全 40 层显存最快速度（256K 下为 51.2 tok/s）；开启后在 UD-IQ4_XS 下 <= 128K 自动尝试 -ncmoe 2（256K 用 -ncmoe 5）。"
+en = "Loads mmproj-BF16.gguf for image inputs in both engines (PolyStrata uses bundled strata-vision with automatic CPU fallback if VRAM is tight; llama-cpp uses -ncmoe 2 at <= 128K or -ncmoe 5 at 256K)."
+zh-CN = "在双引擎下均支持加载 mmproj-BF16.gguf 处理图片输入（PolyStrata 使用内置 strata-vision 并在显存紧张时自动回退 CPU；llama-cpp 自动切换 -ncmoe 2 或 -ncmoe 5）。"
 
 [[inputs]]
 id = "enable_mtp"
@@ -157,11 +181,11 @@ type = "bool"
 required = false
 default = false
 [inputs.label]
-en = "Enable MTP speculative decoding"
-zh-CN = "启用 MTP 投机解码"
+en = "Enable MTP speculative decoding (llama-cpp)"
+zh-CN = "启用 MTP 投机解码（仅 llama-cpp）"
 [inputs.help]
-en = "Uses --spec-type draft-mtp. On L4 with UD-IQ4_XS, non-MTP -ncmoe 3 outperforms MTP because MTP consumes ~1 GiB VRAM and forces more layers onto CPU; enable for UD-Q4_K_XL -cmoe."
-zh-CN = "启用 --spec-type draft-mtp。在 L4 的 UD-IQ4_XS 上，不开 MTP 的 -ncmoe 3 因省出约 1 GiB 显存而比开 MTP 更快；UD-Q4_K_XL -cmoe 模式建议开启。"
+en = "Applies to engine=llama-cpp only (use polystrata_drafter for PolyStrata). On L4 with llama-cpp UD-IQ4_XS, non-MTP is faster; enable for UD-Q4_K_XL -cmoe."
+zh-CN = "仅在 engine=llama-cpp 时生效（PolyStrata 请使用 polystrata_drafter）。llama-cpp 下 UD-IQ4_XS 建议关闭，UD-Q4_K_XL 建议开启。"
 
 [[inputs]]
 id = "api_key"
@@ -171,8 +195,8 @@ required = false
 en = "API key (optional)"
 zh-CN = "API 密钥（可选）"
 [inputs.help]
-en = "Bearer key for the public OpenAI-compatible API (one line of printable ASCII, no whitespace, e.g. sk-qwen4-...). When Google Drive is connected, type it once or leave it empty once: the key is saved in the Drive cache folder, and later starts can leave this field empty and reuse the same key. Without Drive, an empty field generates a temporary key for that run only."
-zh-CN = "公网 OpenAI 兼容 API 的 Bearer 密钥（单行可打印 ASCII，勿含空格或换行，建议 sk-qwen4-...）。连接 Google 云端硬盘后，只需填写一次（或先留空自动生成一次）；密钥会原子保存到云盘缓存目录，之后每次启动留空都会自动复用同一把密钥。未连接云盘时，留空只会生成当次临时密钥。"
+en = "Bearer key for the public OpenAI/Anthropic-compatible API (one line of printable ASCII, no whitespace, e.g. sk-qwen4-...). When Google Drive is connected, type it once or leave it empty once: the key is saved in the Drive cache folder, and later starts can leave this field empty and reuse the same key. Without Drive, an empty field generates a temporary key for that run only."
+zh-CN = "公网 OpenAI/Anthropic 兼容 API 的 Bearer 密钥（单行可打印 ASCII，勿含空格或换行，建议 sk-qwen4-...）。连接 Google 云端硬盘后，只需填写一次（或留空自动生成一次）；密钥会原子保存到云盘缓存目录，之后留空即可自动复用。未连接云盘时，留空仅生成当次临时密钥。"
 
 [run]
 script = "worker.sh"
@@ -192,14 +216,14 @@ zh-CN = "恢复或下载模型文件"
 [[stages]]
 id = "build"
 [stages.label]
-en = "Restore or build llama-server"
-zh-CN = "恢复或编译 llama-server"
+en = "Prepare inference engine"
+zh-CN = "准备推理引擎（PolyStrata / llama-server）"
 
 [[stages]]
 id = "backend"
 [stages.label]
-en = "Start Qwen4 (128K default, up to 256K)"
-zh-CN = "启动 Qwen4（默认 128K 全层显存，最高 256K）"
+en = "Start Qwen4 (PolyStrata 256K default)"
+zh-CN = "启动 Qwen4（默认 PolyStrata 256K）"
 
 [[stages]]
 id = "warmup"
