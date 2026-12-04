@@ -53,7 +53,7 @@ Open the notebook above, then:
 1. **Cell 1 — free CPU runtime:** mount Drive, check free space, download and SHA-256-verify the selected `QUANT` (`UD-IQ4_XS` default or `UD-Q4_K_XL`), `engram-Q8_0`, and `mmproj-BF16` into `MyDrive/Qwen4-35B-A3B-Cache/`, and merge into `manifest.json`. Designed for a zero-compute-unit CPU runtime.
 2. **Cell 2 — short L4 runtime:** compile `llama-server` for `sm_89` once and cache `llama-server-l4-sm89.tar.zst` in Drive; later runs extract it in seconds.
 3. **Cell 3 — L4 validation:** restore the model with `MODEL_SOURCE` (`hf-fast` by default: aria2 2-file x 16-connection direct Hugging Face pull; `drive`: 2-worker Drive restore), optionally verify full SHA-256 with `VERIFY_SHA256`, launch Qwen4 with the 256K context and Route-B optimal profile, run health/model/chat checks, and print VRAM, RAM and tokens/s.
-4. **Cell 4 — access:** show Colab's native port-forwarded web chat link and optionally start a temporary Cloudflare tunnel protected by the Bearer API key; with Drive connected, the first run saves one fixed key in the cache folder and later runs reuse it.
+4. **Cell 4 — access:** show Colab's native port-forwarded web chat link, reuse Drive-cached `cloudflared` and `.api_key`, and start a Cloudflare Named Tunnel (fixed domain) automatically when `.cf_tunnel_token` and `.cf_tunnel_url` exist in the Drive cache folder, or fall back to a temporary `trycloudflare.com` tunnel.
 
 Each cell is idempotent. Do not keep an L4 runtime running after validation; disconnect and delete it.
 
@@ -77,7 +77,8 @@ The manifest is `api = 1`, declares `needs = ["hf_token", "drive"]`, requests `a
 - **`model_source = "drive"`:** prefer the Drive cache and copy it to local SSD with two parallel workers. If the Drive cache is partial, complete files are copied first and only missing files are downloaded; in this mode newly downloaded files are saved back to Drive for future runs.
 - **Progress:** restore status reports downloaded MiB / total MiB, percentage, live MiB/s, and elapsed seconds every five seconds during direct download.
 - **Bootstrap compatibility:** `worker.sh` accepts any `scripts/run.sh` version in the `0.4.*` compatibility line, so later `0.4.x` patches do not break already installed bootstrappers.
-- **Tunnel self-check safety:** the quick tunnel uses HTTP/2, waits for Cloudflare's `Registered tunnel connection` log line before the first public DNS probe, verifies local API authentication first, and exposes `tunnel_self_verified`. If the Colab VM's public self-check is inconclusive but cloudflared is alive and registered, the worker still publishes `ready` instead of killing the healthy `llama-server`.
+- **Tunnel self-check safety:** both quick tunnels and named tunnels use HTTP/2, wait for Cloudflare's `Registered tunnel connection` log line before the first public DNS probe, verify local API authentication first, and expose `tunnel_mode` (`"named-tunnel"` or `"quick-tunnel"`) and `tunnel_self_verified`. If the Colab VM's public self-check is inconclusive but cloudflared is alive and registered, the worker still publishes `ready` instead of killing the healthy `llama-server`.
+- **Optional Cloudflare Named Tunnel (v0.4.2):** place `.cf_tunnel_token` (single-line token) and `.cf_tunnel_url` (single-line `https://...`) in the Google Drive cache folder to bind a permanent domain with zero secrets stored in this repository, making it ready for permanent integration into external gateways such as Magpie. The token is validated and copied atomically to a mode-0600 file and passed via `--token-file` (never on the command line); if the named tunnel config is absent/invalid or fails to establish, the worker safely falls back to a `trycloudflare.com` quick tunnel, and once active, keepalive reconnects the same named tunnel without changing the URL.
 
 These changes are designed to reduce the cold-start bottleneck caused by single-stream Drive FUSE copies, mandatory 40 GB local SHA-256 hashing, and avoidable source compilation. The heavy binary/key assets still use Drive; only the large model payload uses the faster direct path by default.
 
@@ -85,8 +86,8 @@ These changes are designed to reduce the cold-start bottleneck caused by single-
 
 - This repository must not contain email addresses, access tokens, Tailscale IP addresses, private machine paths or workspace identifiers.
 - No token or private address is hard-coded. Hugging Face authentication is optional and supplied only through Colab Playground's `hf_token` capability.
-- The notebook and plugin pass the API key through a mode-0600 file instead of the server command line. When Drive is connected, one fixed key is stored at `.api_key` inside the cache folder; without Drive they generate an ephemeral runtime key. No key is stored in this repository.
-- Cloudflare temporary tunnels are optional. Native Colab port forwarding is the default.
+- The notebook and plugin pass the API key and optional Cloudflare named tunnel token through mode-0600 files instead of command-line arguments. When Drive is connected, one fixed API key is stored at `.api_key` and optional named tunnel settings may be stored at `.cf_tunnel_token` and `.cf_tunnel_url` inside the Drive cache folder; without Drive they generate an ephemeral runtime key. No key, token, or domain is stored in this repository.
+- Cloudflare tunnels are optional and support automatic fallback to temporary tunnels or native Colab port forwarding.
 
 ## License
 

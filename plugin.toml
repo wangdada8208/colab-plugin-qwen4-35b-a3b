@@ -1,6 +1,6 @@
 api = 1
 id = "qwen4-35b-a3b"
-version = "0.4.1"
+version = "0.4.2"
 needs = ["hf_token", "drive"]
 
 [name]
@@ -25,8 +25,8 @@ default = "Qwen4-35B-A3B-Cache"
 en = "Google Drive cache folder"
 zh-CN = "Google 云端硬盘缓存文件夹"
 [inputs.help]
-en = "Folder under MyDrive containing the model files, Engram table, mmproj, llama-server-l4-sm89.tar.zst, cloudflared and the reusable .api_key. Connect Google Drive to skip compilation, reuse cloudflared and the fixed key in seconds, and provide an emergency model fallback; choose model_source=drive if you prefer Drive as the primary model source."
-zh-CN = "MyDrive 下存放模型、Engram 表、mmproj、llama-server-l4-sm89.tar.zst、cloudflared 与可复用 .api_key 的文件夹。连接云盘后可跳过编译、秒级复用 cloudflared 和固定密钥，并作为模型直拉失败时的应急恢复；若希望优先从云盘拷贝模型，请选择 model_source=drive。"
+en = "Folder under MyDrive containing the model files, Engram table, mmproj, llama-server-l4-sm89.tar.zst, cloudflared, the reusable .api_key, and optional .cf_tunnel_token + .cf_tunnel_url for a fixed-domain Cloudflare named tunnel. Connect Google Drive to skip compilation, reuse cloudflared and the fixed key/domain in seconds, and provide an emergency model fallback; choose model_source=drive if you prefer Drive as the primary model source."
+zh-CN = "MyDrive 下存放模型、Engram 表、mmproj、llama-server-l4-sm89.tar.zst、cloudflared、可复用 .api_key 以及可选固定域名命名隧道配置（.cf_tunnel_token + .cf_tunnel_url）的文件夹。连接云盘后可跳过编译、秒级复用 cloudflared 和固定密钥/域名，并作为模型直拉失败时的应急恢复；若希望优先从云盘拷贝模型，请选择 model_source=drive。"
 
 [[inputs]]
 id = "model_source"

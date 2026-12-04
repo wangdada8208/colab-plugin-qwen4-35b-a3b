@@ -5,7 +5,7 @@ set -euo pipefail
 RUN_DIR="${PLUGIN_RUN_DIR:-/tmp/qwen4-plugin-run}"
 STATUS_FILE="${PLUGIN_STATUS_FILE:-$RUN_DIR/status.json}"
 HEARTBEAT_FILE="${PLUGIN_HEARTBEAT:-$RUN_DIR/heartbeat}"
-EXPECTED_RUN_VERSION="0.4.1"
+EXPECTED_RUN_VERSION="0.4.2"
 COMPAT_RUN_VERSION_PREFIX="${EXPECTED_RUN_VERSION%.*}."
 mkdir -p "$RUN_DIR"
 date -u +%s > "$HEARTBEAT_FILE" 2>/dev/null || true

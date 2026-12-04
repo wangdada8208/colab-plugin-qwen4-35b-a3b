@@ -2,7 +2,7 @@
 # Colab Playground worker for unsloth/Qwen4-35B-A3B-GGUF on an L4 runtime.
 set -euo pipefail
 
-QWEN4_RUN_VERSION="0.4.1"
+QWEN4_RUN_VERSION="0.4.2"
 RUN_DIR="${PLUGIN_RUN_DIR:-/tmp/qwen4-plugin-run}"
 STATUS_FILE="${PLUGIN_STATUS_FILE:-$RUN_DIR/status.json}"
 HEARTBEAT_FILE="${PLUGIN_HEARTBEAT:-$RUN_DIR/heartbeat}"
@@ -96,6 +96,10 @@ TUNNEL_PID=""
 TUNNEL_LOG="$RUN_DIR/cloudflared.log"
 PUBLIC_URL=""
 PUBLIC_API_BASE=""
+TUNNEL_MODE="quick-tunnel"
+NAMED_TUNNEL_ENABLED=0
+NAMED_TUNNEL_URL=""
+CF_TOKEN_FILE="$RUN_DIR/cf-tunnel-token"
 CURRENT_STAGE="check"
 CACHE_MODE="unknown"
 DRIVE_CONNECTED=0
@@ -189,6 +193,7 @@ cleanup() {
     kill "$TUNNEL_PID" 2>/dev/null || true
     wait "$TUNNEL_PID" 2>/dev/null || true
   fi
+  rm -f "$CF_TOKEN_FILE" "$CF_TOKEN_FILE.tmp" 2>/dev/null || true
   if [ -n "${SERVER_PID:-}" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
     kill "$SERVER_PID" 2>/dev/null || true
     for _ in $(seq 1 20); do
@@ -1642,13 +1647,137 @@ if [ "$CLOUDFLARED_SOURCE" = "unknown" ]; then
   fi
 fi
 
+resolve_named_tunnel_config() {
+  NAMED_TUNNEL_ENABLED=0
+  NAMED_TUNNEL_URL=""
+  TUNNEL_MODE="quick-tunnel"
+  rm -f "$CF_TOKEN_FILE" "$CF_TOKEN_FILE.tmp" 2>/dev/null || true
+
+  if [ "${DRIVE_CONNECTED:-0}" != "1" ] || [ -z "${CACHE_DIR:-}" ]; then
+    return 0
+  fi
+  local src_token="$CACHE_DIR/.cf_tunnel_token"
+  local src_url="$CACHE_DIR/.cf_tunnel_url"
+  if [ ! -s "$src_token" ]; then
+    return 0
+  fi
+
+  local parsed_url=""
+  if ! parsed_url=$(python3 - "$src_token" "$CF_TOKEN_FILE" "$src_url" <<'PY'
+import os, sys, urllib.parse
+
+src_token, dst_token, src_url = sys.argv[1:4]
+
+def read_single_line_ascii(path, label):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(16385)
+    except OSError as exc:
+        raise ValueError(f"cannot read {label}: {exc}")
+    if len(raw) > 16384:
+        raise ValueError(f"{label} exceeds 16 KiB")
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise ValueError(f"{label} must be ASCII")
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
+    if not text or not all(33 <= ord(ch) <= 126 for ch in text):
+        raise ValueError(f"{label} must be one line of printable ASCII without whitespace or control characters")
+    return text
+
+try:
+    token = read_single_line_ascii(src_token, ".cf_tunnel_token")
+    if len(token) < 20:
+        raise ValueError(".cf_tunnel_token must be at least 20 characters")
+    if not os.path.isfile(src_url) or os.path.getsize(src_url) == 0:
+        raise ValueError(".cf_tunnel_url is missing or empty")
+    url_raw = read_single_line_ascii(src_url, ".cf_tunnel_url").rstrip("/")
+    if not url_raw.startswith("https://"):
+        raise ValueError(".cf_tunnel_url must start with https://")
+    parts = urllib.parse.urlsplit(url_raw)
+    if (
+        parts.scheme != "https"
+        or not parts.netloc
+        or not parts.hostname
+        or "." not in parts.hostname
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError(".cf_tunnel_url must be a valid https:// URL without credentials, query, or fragment")
+except ValueError as exc:
+    sys.stderr.write(f"[tunnel] warning: {exc}; falling back to quick tunnel.\n")
+    raise SystemExit(1)
+
+os.makedirs(os.path.dirname(dst_token), exist_ok=True)
+tmp = dst_token + ".tmp"
+try:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(token.encode("ascii"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dst_token)
+    os.chmod(dst_token, 0o600)
+    try:
+        dfd = os.open(os.path.dirname(dst_token), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+except Exception as exc:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    sys.stderr.write(f"[tunnel] warning: failed to copy .cf_tunnel_token ({exc}); falling back to quick tunnel.\n")
+    raise SystemExit(1)
+
+print(url_raw)
+PY
+  ); then
+    rm -f "$CF_TOKEN_FILE" "$CF_TOKEN_FILE.tmp" 2>/dev/null || true
+    return 0
+  fi
+
+  if [ -z "$parsed_url" ]; then
+    echo "[tunnel] warning: Drive named tunnel URL resolved empty; falling back to quick tunnel." >&2
+    rm -f "$CF_TOKEN_FILE" 2>/dev/null || true
+    return 0
+  fi
+
+  NAMED_TUNNEL_ENABLED=1
+  NAMED_TUNNEL_URL="$parsed_url"
+  TUNNEL_MODE="named-tunnel"
+  echo "[tunnel] Named tunnel configured from Drive cache: $NAMED_TUNNEL_URL"
+  if [ "$API_PORT" != "8000" ]; then
+    echo "[tunnel] note: API_PORT=$API_PORT differs from default 8000; ensure your Cloudflare named tunnel ingress routes to 127.0.0.1:$API_PORT (server-side default is 127.0.0.1:8000)."
+  fi
+}
+
 start_tunnel_process() {
+  local mode="${1:-$TUNNEL_MODE}"
   if [ -n "${TUNNEL_PID:-}" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
     kill "$TUNNEL_PID" 2>/dev/null || true
     wait "$TUNNEL_PID" 2>/dev/null || true
   fi
   rm -f "$TUNNEL_LOG"
-  "$CLOUDFLARED_BIN" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$API_PORT" >"$TUNNEL_LOG" 2>&1 &
+  if [ "$mode" = "named-tunnel" ]; then
+    if [ ! -s "$CF_TOKEN_FILE" ]; then
+      echo "[tunnel] warning: named tunnel token file is missing: $CF_TOKEN_FILE" >&2
+      return 1
+    fi
+    "$CLOUDFLARED_BIN" tunnel --no-autoupdate --protocol http2 run --token-file "$CF_TOKEN_FILE" >"$TUNNEL_LOG" 2>&1 &
+  else
+    "$CLOUDFLARED_BIN" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$API_PORT" >"$TUNNEL_LOG" 2>&1 &
+  fi
   TUNNEL_PID=$!
 }
 
@@ -1780,11 +1909,16 @@ PY
 
 assess_tunnel_candidate() {
   local url="$1"
+  local settle_s="${2:-5}"
   if ! wait_for_tunnel_registration 45; then
     echo "[tunnel] warning: cloudflared did not confirm 'Registered tunnel connection' within 45s for $url."
     return 1
   fi
-  sleep 5
+  if [ "$settle_s" = "3" ]; then
+    sleep 3
+  else
+    sleep 5
+  fi
   if verify_public_tunnel "$url"; then
     TUNNEL_SELF_VERIFIED=1
     return 0
@@ -1792,7 +1926,7 @@ assess_tunnel_candidate() {
   cat "$RUN_DIR/tunnel-verify.log" 2>/dev/null || true
   if kill -0 "$TUNNEL_PID" 2>/dev/null && tunnel_registration_seen; then
     TUNNEL_SELF_VERIFIED=0
-    echo "[tunnel] WARNING: the Colab VM could not self-verify the public tunnel within the retry window, but cloudflared is alive, a trycloudflare URL exists, and the tunnel connection is registered; publishing ready instead of killing the healthy llama-server."
+    echo "[tunnel] WARNING: the Colab VM could not self-verify the public tunnel within the retry window, but cloudflared is alive, $TUNNEL_MODE URL ($url) is ready, and the tunnel connection is registered; publishing ready instead of killing the healthy llama-server."
     write_status "running" "tunnel" "0.95" "cloudflared is registered; public self-check is inconclusive, publishing API without killing llama-server"
     return 0
   fi
@@ -1800,34 +1934,44 @@ assess_tunnel_candidate() {
   return 1
 }
 
-open_verified_tunnel() {
-  if ! verify_local_api_auth; then
-    cat "$RUN_DIR/local-api-verify.log" 2>/dev/null || true
-    fail "Local API authentication check failed before opening the public tunnel."
-  fi
-  local attempt url
+run_tunnel_attempts() {
+  local mode="$1"
+  local attempt url settle_s
   for attempt in 1 2 3; do
-    write_status "running" "tunnel" "0.5" "Opening Cloudflare quick tunnel with HTTP/2 (attempt $attempt/3)..."
-    start_tunnel_process
+    if [ "$mode" = "named-tunnel" ]; then
+      write_status "running" "tunnel" "0.5" "Opening Cloudflare named tunnel with HTTP/2 (attempt $attempt/3)..."
+    else
+      write_status "running" "tunnel" "0.5" "Opening Cloudflare quick tunnel with HTTP/2 (attempt $attempt/3)..."
+    fi
+    if ! start_tunnel_process "$mode"; then
+      sleep $((attempt * 2))
+      continue
+    fi
     url=""
-    for _ in $(seq 1 45); do
-      if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-        break
-      fi
-      url=$(tunnel_url_from_log)
-      [ -n "$url" ] && break
-      sleep 1
-    done
+    settle_s=5
+    if [ "$mode" = "named-tunnel" ]; then
+      url="$NAMED_TUNNEL_URL"
+      settle_s=3
+    else
+      for _ in $(seq 1 45); do
+        if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+          break
+        fi
+        url=$(tunnel_url_from_log)
+        [ -n "$url" ] && break
+        sleep 1
+      done
+    fi
     if [ -n "$url" ]; then
       write_status "running" "tunnel" "0.78" "Waiting for Cloudflare edge registration before the first public DNS probe..."
-      if assess_tunnel_candidate "$url"; then
+      TUNNEL_MODE="$mode"
+      if assess_tunnel_candidate "$url" "$settle_s"; then
         PUBLIC_URL="$url"
         PUBLIC_API_BASE="${url}/v1"
         return 0
       fi
-    else
-      tail -n 20 "$TUNNEL_LOG" 2>/dev/null || true
     fi
+    tail -n 20 "$TUNNEL_LOG" 2>/dev/null || true
     if [ -n "${TUNNEL_PID:-}" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
       kill "$TUNNEL_PID" 2>/dev/null || true
       wait "$TUNNEL_PID" 2>/dev/null || true
@@ -1838,11 +1982,28 @@ open_verified_tunnel() {
   return 1
 }
 
+open_verified_tunnel() {
+  if ! verify_local_api_auth; then
+    cat "$RUN_DIR/local-api-verify.log" 2>/dev/null || true
+    fail "Local API authentication check failed before opening the public tunnel."
+  fi
+  resolve_named_tunnel_config
+  if [ "$NAMED_TUNNEL_ENABLED" = "1" ]; then
+    if run_tunnel_attempts "named-tunnel"; then
+      return 0
+    fi
+    echo "[tunnel] warning: named tunnel failed after 3 attempts; falling back to Cloudflare quick tunnel." >&2
+    NAMED_TUNNEL_ENABLED=0
+    TUNNEL_MODE="quick-tunnel"
+  fi
+  run_tunnel_attempts "quick-tunnel"
+}
+
 build_outputs_json() {
-  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$MODEL_SOURCE" "$VERIFY_SHA256" "$TUNNEL_SELF_VERIFIED" <<'PY'
+  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$MODEL_SOURCE" "$VERIFY_SHA256" "$TUNNEL_SELF_VERIFIED" "$TUNNEL_MODE" <<'PY'
 import json,sys
 (pub_api,pub_url,model,key_path,key_source,key_persisted,gpu,total,used,mem,cache,drive_connected,build_mode,cloudflared_source,
- quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,model_source,verify_sha256,tunnel_self_verified)=sys.argv[1:]
+ quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,model_source,verify_sha256,tunnel_self_verified,tunnel_mode)=sys.argv[1:]
 key=open(key_path, encoding="ascii").read()
 show_key = key_source != "user-input"
 nctx_i=int(float(nctx_total)); par_i=int(parallel); slot_i=int(float(nctx_slot))
@@ -1863,6 +2024,7 @@ print(json.dumps({
  "binary_source": build_mode,
  "compile_skipped": build_mode != "source-compile",
  "cloudflared_source": cloudflared_source,
+ "tunnel_mode": tunnel_mode,
  "tunnel_self_verified": tunnel_self_verified == "1",
  "quant": quant,
  "n_ctx_total": nctx_i,
@@ -1883,7 +2045,7 @@ publish_ready_status() {
   local note="${1:-ready}"
   GPU_USED=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9' || echo "$GPU_USED")
   OUTPUTS_JSON=$(build_outputs_json "$PUBLIC_API_BASE" "$PUBLIC_URL")
-  write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($QUANT) ${note}: ${PUBLIC_API_BASE} (${TPS} tok/s, per-slot ctx ${NCTX_SLOT}, np=${PARALLEL})" "$OUTPUTS_JSON"
+  write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($QUANT) ${note}: ${PUBLIC_API_BASE} (${TPS} tok/s, per-slot ctx ${NCTX_SLOT}, np=${PARALLEL}, tunnel=${TUNNEL_MODE})" "$OUTPUTS_JSON"
 }
 
 open_verified_tunnel || fail "Could not establish a Cloudflare tunnel after 3 attempts; llama-server itself is healthy locally."
@@ -1894,6 +2056,7 @@ else
 fi
 echo "[ready] Public OpenAI API Base: $PUBLIC_API_BASE"
 echo "[ready] Public Web Chat UI:     $PUBLIC_URL"
+echo "[ready] Tunnel mode:            $TUNNEL_MODE"
 echo "[ready] Model ID:               $MODEL_ID"
 echo "[ready] Cache:                  model=$CACHE_MODE binary=$BUILD_MODE cloudflared=$CLOUDFLARED_SOURCE"
 echo "[ready] Context:                total=$CONTEXT_SIZE parallel=$PARALLEL per-slot=$NCTX_SLOT"
@@ -1926,32 +2089,40 @@ restart_tunnel_if_needed() {
   [ "$now" -lt "$TUNNEL_RETRY_AFTER" ] && return 0
   if [ "$TUNNEL_RECONNECTING" = "0" ]; then
     TUNNEL_RECONNECTING=1
-    echo "[tunnel] cloudflared exited; llama-server stays loaded while the tunnel reconnects."
+    echo "[tunnel] cloudflared exited; llama-server stays loaded while the tunnel reconnects ($TUNNEL_MODE)."
     local reconnect_outputs="${OUTPUTS_JSON-}"
     [ -n "$reconnect_outputs" ] || reconnect_outputs='{}'
-    write_status "ready" "tunnel" "1.0" "llama-server is healthy; Cloudflare tunnel reconnecting" "$reconnect_outputs"
+    write_status "ready" "tunnel" "1.0" "llama-server is healthy; Cloudflare $TUNNEL_MODE reconnecting" "$reconnect_outputs"
   fi
-  start_tunnel_process
-  local url=""
-  for _ in $(seq 1 25); do
-    kill -0 "$TUNNEL_PID" 2>/dev/null || break
-    url=$(tunnel_url_from_log)
-    [ -n "$url" ] && break
-    sleep 1
-  done
-  if [ -n "$url" ] && assess_tunnel_candidate "$url"; then
-    PUBLIC_URL="$url"
-    PUBLIC_API_BASE="${url}/v1"
-    TUNNEL_BACKOFF=15
-    TUNNEL_RETRY_AFTER=0
-    TUNNEL_RECONNECTING=0
-    echo "[tunnel] Cloudflare tunnel recovered: $PUBLIC_API_BASE"
-    if [ "$TUNNEL_SELF_VERIFIED" = "1" ]; then
-      publish_ready_status "tunnel recovered"
+  if start_tunnel_process "$TUNNEL_MODE"; then
+    local url=""
+    local settle_s=5
+    if [ "$TUNNEL_MODE" = "named-tunnel" ]; then
+      url="$NAMED_TUNNEL_URL"
+      [ -n "$url" ] || url="$PUBLIC_URL"
+      settle_s=3
     else
-      publish_ready_status "tunnel recovered (public self-check inconclusive)"
+      for _ in $(seq 1 25); do
+        kill -0 "$TUNNEL_PID" 2>/dev/null || break
+        url=$(tunnel_url_from_log)
+        [ -n "$url" ] && break
+        sleep 1
+      done
     fi
-    return 0
+    if [ -n "$url" ] && assess_tunnel_candidate "$url" "$settle_s"; then
+      PUBLIC_URL="$url"
+      PUBLIC_API_BASE="${url}/v1"
+      TUNNEL_BACKOFF=15
+      TUNNEL_RETRY_AFTER=0
+      TUNNEL_RECONNECTING=0
+      echo "[tunnel] Cloudflare tunnel recovered ($TUNNEL_MODE): $PUBLIC_API_BASE"
+      if [ "$TUNNEL_SELF_VERIFIED" = "1" ]; then
+        publish_ready_status "tunnel recovered"
+      else
+        publish_ready_status "tunnel recovered (public self-check inconclusive)"
+      fi
+      return 0
+    fi
   fi
   if [ -n "${TUNNEL_PID:-}" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
     kill "$TUNNEL_PID" 2>/dev/null || true
