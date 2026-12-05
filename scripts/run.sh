@@ -44,6 +44,10 @@ POLYSTRATA_CONV_CACHE_MIN_FREE_MIB="${PLUGIN_INPUT_CONVERSATION_CACHE_MIN_FREE_M
 case "$POLYSTRATA_CONV_CACHE_MIN_FREE_MIB" in
   ''|*[!0-9]*) echo "conversation_cache_min_free_mib must be a non-negative integer (got: $POLYSTRATA_CONV_CACHE_MIN_FREE_MIB)"; exit 2 ;;
 esac
+POLYSTRATA_PROMPT_CACHE="${PLUGIN_INPUT_PROMPT_CACHE:-16}"
+case "$POLYSTRATA_PROMPT_CACHE" in
+  ''|*[!0-9]*) echo "prompt_cache must be a non-negative integer (got: $POLYSTRATA_PROMPT_CACHE)"; exit 2 ;;
+esac
 
 MODEL_SOURCE="${PLUGIN_INPUT_MODEL_SOURCE:-hf-fast}"
 case "$MODEL_SOURCE" in
@@ -1642,7 +1646,7 @@ PY
 write_polystrata_config() {
   local threads
   threads=$(nproc 2>/dev/null || echo 12)
-  python3 - "$POLY_CFG_FILE" "$POLY_BIN_DIR" "$POLY_REPO_DIR" "$POLY_PACK_DIR" "$LOCAL_ROOT" "$MODEL_REL" "$MMPROJ_REL" "$DFLASH2_WEIGHTS_REL" "$ALIAS" "$API_PORT" "$CONTEXT_SIZE" "$threads" "$POLYSTRATA_DRAFTER" "$ENABLE_VISION" "$RUN_DIR/api-key" "$POLY_ENGINE_LOG" "$POLYSTRATA_CONV_CACHE_MIB" "$POLYSTRATA_CONV_CACHE_SLOTS" "$POLYSTRATA_CONV_CACHE_MIN_FREE_MIB" <<'PY'
+  python3 - "$POLY_CFG_FILE" "$POLY_BIN_DIR" "$POLY_REPO_DIR" "$POLY_PACK_DIR" "$LOCAL_ROOT" "$MODEL_REL" "$MMPROJ_REL" "$DFLASH2_WEIGHTS_REL" "$ALIAS" "$API_PORT" "$CONTEXT_SIZE" "$threads" "$POLYSTRATA_DRAFTER" "$ENABLE_VISION" "$RUN_DIR/api-key" "$POLY_ENGINE_LOG" "$POLYSTRATA_CONV_CACHE_MIB" "$POLYSTRATA_CONV_CACHE_SLOTS" "$POLYSTRATA_CONV_CACHE_MIN_FREE_MIB" "$POLYSTRATA_PROMPT_CACHE" <<'PY'
 import json, os, sys
 
 (
@@ -1651,7 +1655,8 @@ import json, os, sys
     alias, api_port_s, ctx_s, threads_s, drafter, vision_s,
     key_path, engine_log,
     conv_cache_mib_s, conv_cache_slots_s, conv_cache_min_free_s,
-) = sys.argv[1:20]
+    prompt_cache_s,
+) = sys.argv[1:21]
 
 with open(key_path, encoding="ascii") as f:
     api_key = f.read().strip()
@@ -1666,6 +1671,7 @@ args = [
     "--model", os.path.join(local_root, model_rel),
     "--max-context", str(int(ctx_s)),
     "--threads", str(max(1, int(threads_s))),
+    "--prompt-cache", str(max(0, int(prompt_cache_s))),
 ]
 if conv_cache_mib_s == "auto" or int(conv_cache_mib_s) > 0:
     args += [
@@ -1745,7 +1751,7 @@ extract_polystrata_tokenizer() {
 
 start_polystrata_server() {
   write_polystrata_config
-  echo "[backend] Starting PolyStrata serve.server ($QUANT, c=$CONTEXT_SIZE, basinkv=1, drafter=$POLYSTRATA_DRAFTER, conv_cache=${POLYSTRATA_CONV_CACHE_MIB}MiB/${POLYSTRATA_CONV_CACHE_SLOTS}slots, vision=$ENABLE_VISION, model_name=$ALIAS)"
+  echo "[backend] Starting PolyStrata serve.server ($QUANT, c=$CONTEXT_SIZE, basinkv=1, drafter=$POLYSTRATA_DRAFTER, prompt_cache=$POLYSTRATA_PROMPT_CACHE, conv_cache=${POLYSTRATA_CONV_CACHE_MIB}MiB/${POLYSTRATA_CONV_CACHE_SLOTS}slots, vision=$ENABLE_VISION, model_name=$ALIAS)"
   env "PYTHONPATH=$POLY_REPO_DIR/terminal" \
       "LD_LIBRARY_PATH=$POLY_BIN_DIR:/usr/lib64-nvidia:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" \
       "STRATA_NO_PRESET=1" \
