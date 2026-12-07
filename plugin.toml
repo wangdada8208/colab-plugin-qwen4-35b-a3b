@@ -1,6 +1,6 @@
 api = 1
 id = "qwen4-35b-a3b"
-version = "0.6.0"
+version = "0.6.1"
 needs = ["hf_token", "drive"]
 
 [name]
@@ -184,8 +184,8 @@ default = false
 en = "Enable MTP speculative decoding (llama-cpp)"
 zh-CN = "启用 MTP 投机解码（仅 llama-cpp）"
 [inputs.help]
-en = "Applies to engine=llama-cpp only (use polystrata_drafter for PolyStrata). On L4 with llama-cpp UD-IQ4_XS, non-MTP is faster; enable for UD-Q4_K_XL -cmoe."
-zh-CN = "仅在 engine=llama-cpp 时生效（PolyStrata 请使用 polystrata_drafter）。llama-cpp 下 UD-IQ4_XS 建议关闭，UD-Q4_K_XL 建议开启。"
+en = "Applies to engine=llama-cpp only (use polystrata_drafter for PolyStrata). On L4 with llama-cpp UD-IQ4_XS, non-MTP is faster; enable for UD-Q4_K_XL -cmoe. When enabled, the worker explicitly uses --spec-draft-n-max 3 (the upstream llama.cpp default, matching the Dec 7 MTP guidance to use 2 or more draft tokens)."
+zh-CN = "仅在 engine=llama-cpp 时生效（PolyStrata 请使用 polystrata_drafter）。llama-cpp 下 UD-IQ4_XS 建议关闭，UD-Q4_K_XL 建议开启；启用时显式使用 --spec-draft-n-max 3（与上游 llama.cpp 默认值一致，并符合 12 月 7 日 MTP 至少 2 个草稿 token 的建议）。"
 
 [[inputs]]
 id = "api_key"

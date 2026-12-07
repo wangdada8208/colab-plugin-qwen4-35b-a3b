@@ -5,15 +5,16 @@
 This public repository contains two ways to run `unsloth/Qwen4-35B-A3B-GGUF` on a Google Colab L4 with dual-engine support — defaulting to **PolyStrata** (`v0.2.20-poly.10` CUDA 13 prebuilt, zero compile) + **BasinKV** + **embedded MTP** at **256K** context (`92.6 tok/s` short, `85.6–87.3 tok/s` at 64K–128K, 100% routed experts pinned in L4 VRAM):
 
 1. a four-cell notebook (`notebooks/Qwen4_35B_A3B_L4_Drive_Cache.ipynb`) supporting `QWEN4_ENGINE=polystrata` (default, zero compile) and `QWEN4_ENGINE=llama-cpp`;
-2. a Colab Playground plugin (`plugin.toml` + `worker.sh` + `scripts/run.sh`, `v0.6.0`) for one-click deployment with selectable `engine` (`polystrata` default / `llama-cpp`), `polystrata_drafter` (`mtp` default / `dflash2` / `none`), `context_size` (default `262144`), `model_source` (`hf-fast` default / `drive`), `verify_sha256`, `quant`, `enable_vision`, and `llama-cpp` tuning options.
+2. a Colab Playground plugin (`plugin.toml` + `worker.sh` + `scripts/run.sh`, `v0.6.1`) for one-click deployment with selectable `engine` (`polystrata` default / `llama-cpp`), `polystrata_drafter` (`mtp` default / `dflash2` / `none`), `context_size` (default `262144`), `model_source` (`hf-fast` default / `drive`), `verify_sha256`, `quant`, `enable_vision`, and `llama-cpp` tuning options.
 
-## v0.6.0 defaults (PolyStrata + BasinKV + embedded MTP @ 256K)
+## v0.6.1 defaults (PolyStrata + BasinKV + embedded MTP @ 256K)
 
 - **Zero-compile CUDA 13 binary + `serve.server`:** downloads and SHA-256-verifies the official `strata-poly-linux-x64-cuda13-ba2ae79b8a871167.tar.gz` release (`91,051,204` bytes, cached to Google Drive when connected for instant reuse), extracts the tokenizer in ~3s with `tools/strata_tokenizer.py`, and launches `python3 -m serve.server` with `"model_name": "Qwen4-35B-A3B"`, `"basinkv": true`, `"engine_silence_s": 0`, and mode-0600 configuration (`strata-qwen4.json`, no secrets in process arguments).
 - **100% expert VRAM residency at 256K (`UD-IQ4_XS`):** BasinKV (`quest + int8`, 2,048-token FP16 hot slab) shrinks 256K GPU KV cache to ~204 MiB, allowing all `10,496 / 10,496` routed experts (`UD-IQ4_XS` 2-shard, 32.0 GB total) to stay in L4 VRAM (`20,640 / 23,034 MiB`) with zero CPU MoE offload.
 - **Why embedded `mtp` is the default over `dflash2`:** on L4, embedded `blk.40` MTP (`polystrata_drafter = "mtp"`) reaches **92.6 tok/s** short and **85.6–87.3 tok/s** at 64K–128K (66.9%–73.3% acceptance, 20.5s startup), outperforming DFlash2 (`63.3–66.3 tok/s` at 64K–256K) while skipping the extra 790 MB download and ~310 MiB VRAM. Both `dflash2` (`RadixArk/Qwen4-35B-A3B-Dflash2`) and `none` (`--no-draft`) remain selectable.
 - **Full OpenAI / Anthropic / Tool Calling compatibility:** exposes `/v1/models` (`id: "Qwen4-35B-A3B"`), `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/status`, and `/health` with `Authorization: Bearer` and `x-api-key` authentication (compatible with Magpie, Codex, and Claude Code).
 - **Keepalive & heartbeat:** refreshes Colab's local Jupyter session activity every ~45s to prevent headless ~20m reclaim, while updating `$HEARTBEAT_FILE` strictly when `/v1/status` reports `activity.in_flight > 0` (or `slots_busy` in `llama-cpp` mode) so Playground idle/runtime limits stay intact.
+- **Dec 7 MTP fingerprint sync:** model shard byte sizes are unchanged, but the first-shard SHA-256 pins now match Unsloth's official Dec 7 MTP update. In `llama-cpp` mode, enabling MTP explicitly passes `--spec-draft-n-max 3` (the current upstream default and within Unsloth's “2 or higher” guidance); PolyStrata already adaptively uses up to 3 embedded-MTP draft tokens under its default Qwen4 window.
 
 ## Real L4 benchmark comparison: PolyStrata vs llama.cpp (2026-12-05)
 

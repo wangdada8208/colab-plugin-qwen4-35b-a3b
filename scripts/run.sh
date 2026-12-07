@@ -2,7 +2,7 @@
 # Colab Playground worker for unsloth/Qwen4-35B-A3B-GGUF on an L4 runtime (PolyStrata default + llama.cpp).
 set -euo pipefail
 
-QWEN4_RUN_VERSION="0.6.0"
+QWEN4_RUN_VERSION="0.6.1"
 RUN_DIR="${PLUGIN_RUN_DIR:-/tmp/qwen4-plugin-run}"
 STATUS_FILE="${PLUGIN_STATUS_FILE:-$RUN_DIR/status.json}"
 HEARTBEAT_FILE="${PLUGIN_HEARTBEAT:-$RUN_DIR/heartbeat}"
@@ -88,7 +88,7 @@ case "$QUANT" in
   UD-IQ4_XS)
     MODEL_REL="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
     MODEL_SIZE=20516282464
-    MODEL_SHA256="513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"
+    MODEL_SHA256="9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
     SHARD2_REL="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
     SHARD2_SIZE=11520258240
     SHARD2_SHA256="419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
@@ -96,7 +96,7 @@ case "$QUANT" in
   UD-Q4_K_XL)
     MODEL_REL="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
     MODEL_SIZE=24719106144
-    MODEL_SHA256="c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+    MODEL_SHA256="df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
     SHARD2_REL="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
     SHARD2_SIZE=11520258240
     SHARD2_SHA256="419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
@@ -1816,7 +1816,7 @@ start_once() {
     fi
   fi
   if [ "$ENABLE_MTP" = "1" ]; then
-    args+=(--spec-type draft-mtp)
+    args+=(--spec-type draft-mtp --spec-draft-n-max 3)
   fi
   if [ "$ENABLE_VISION" = "1" ]; then
     args+=(--mmproj "$LOCAL_ROOT/$MMPROJ_REL")
