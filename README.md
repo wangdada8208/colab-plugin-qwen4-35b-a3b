@@ -15,6 +15,7 @@ This public repository contains two ways to run `unsloth/Qwen4-35B-A3B-GGUF` on 
 - **Full OpenAI / Anthropic / Tool Calling compatibility:** exposes `/v1/models` (`id: "Qwen4-35B-A3B"`), `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/status`, and `/health` with `Authorization: Bearer` and `x-api-key` authentication (compatible with Magpie, Codex, and Claude Code).
 - **Keepalive & heartbeat:** refreshes Colab's local Jupyter session activity every ~45s to prevent headless ~20m reclaim, while updating `$HEARTBEAT_FILE` strictly when `/v1/status` reports `activity.in_flight > 0` (or `slots_busy` in `llama-cpp` mode) so Playground idle/runtime limits stay intact.
 - **Dec 7 MTP fingerprint sync:** model shard byte sizes are unchanged, but the first-shard SHA-256 pins now match Unsloth's official Dec 7 MTP update. In `llama-cpp` mode, enabling MTP explicitly passes `--spec-draft-n-max 3` (the current upstream default and within Unsloth's “2 or higher” guidance); PolyStrata already adaptively uses up to 3 embedded-MTP draft tokens under its default Qwen4 window.
+  - Cache caveat: because both updated first shards have exactly the same byte sizes as the previous release, a pre-Dec-7 local/Drive cache is not distinguishable by the default size-only check. Enable `verify_sha256` once, delete/re-download the first shard, or repair it on a free CPU runtime with upstream `MTP/graft_mtp.py` (which downloads only the MTP byte range and SHA-256-checks before writing).
 
 ## Real L4 benchmark comparison: PolyStrata vs llama.cpp (2026-12-05)
 

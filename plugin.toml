@@ -73,8 +73,8 @@ default = false
 en = "Full SHA-256 verification"
 zh-CN = "完整 SHA-256 校验"
 [inputs.help]
-en = "Off by default: downloads and copies verify exact byte counts, which is reliable over HTTPS/TLS and saves ~1.5 minutes of local CPU hashing for 32-40 GB. Turn on for full byte-by-byte SHA-256 verification of model weights (engine release archives are always SHA-256 verified)."
-zh-CN = "默认关闭：模型权重在下载和拷贝后校验精确字节数，HTTPS/TLS 下已足够可靠并可省去约 1.5 分钟本地 CPU 算力；仅需要逐字节校验权重时开启（PolyStrata 预编译引擎包始终校验 SHA-256）。"
+en = "Off by default: downloads and copies verify exact byte counts, which is reliable over HTTPS/TLS and saves ~1.5 minutes of local CPU hashing for 32-40 GB. Turn on for full byte-by-byte SHA-256 verification of model weights (engine release archives are always SHA-256 verified). Because the Dec 7 MTP first shards have unchanged byte sizes, enable this once if reusing a pre-Dec-7 cache, or patch that cache with upstream MTP/graft_mtp.py."
+zh-CN = "默认关闭：模型权重在下载和拷贝后校验精确字节数，HTTPS/TLS 下已足够可靠并可省去约 1.5 分钟本地 CPU 算力；仅需要逐字节校验权重时开启（PolyStrata 预编译引擎包始终校验 SHA-256）。由于 12 月 7 日 MTP 更新的第一分片字节数未变，若复用此前缓存，建议至少开启一次，或用上游 MTP/graft_mtp.py 修补缓存。"
 
 [[inputs]]
 id = "quant"
