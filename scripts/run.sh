@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Colab Playground worker for unsloth/Qwen4-35B-A3B-GGUF on an L4 runtime (PolyStrata default + llama.cpp).
+# Colab Playground worker for Qwen4-35B-A3B on an L4 runtime (Swift-Heretic + PolyStrata poly.16 default, llama.cpp dual-engine).
 set -euo pipefail
 
-QWEN4_RUN_VERSION="0.6.1"
+QWEN4_RUN_VERSION="0.7.0"
 RUN_DIR="${PLUGIN_RUN_DIR:-/tmp/qwen4-plugin-run}"
 STATUS_FILE="${PLUGIN_STATUS_FILE:-$RUN_DIR/status.json}"
 HEARTBEAT_FILE="${PLUGIN_HEARTBEAT:-$RUN_DIR/heartbeat}"
@@ -18,6 +18,11 @@ case "$CACHE_SUBDIR" in
   *..*) echo "cache_dir must not contain '..'"; exit 2 ;;
 esac
 
+MODEL_VARIANT="${PLUGIN_INPUT_MODEL_VARIANT:-swift-heretic}"
+case "$MODEL_VARIANT" in
+  swift-heretic|heretic-v3|sc117|official) ;;
+  *) echo "model_variant must be swift-heretic, heretic-v3, sc117, or official (got: $MODEL_VARIANT)"; exit 2 ;;
+esac
 ENGINE="${PLUGIN_INPUT_ENGINE:-polystrata}"
 case "$ENGINE" in
   polystrata|llama-cpp) ;;
@@ -28,6 +33,7 @@ case "$POLYSTRATA_DRAFTER" in
   mtp|dflash2|none) ;;
   *) echo "polystrata_drafter must be mtp, dflash2, or none (got: $POLYSTRATA_DRAFTER)"; exit 2 ;;
 esac
+POLYSTRATA_FAST_DRAFT_HEAD_IN="${PLUGIN_INPUT_POLYSTRATA_FAST_DRAFT_HEAD:-0}"
 POLYSTRATA_CONV_CACHE_MIB="${PLUGIN_INPUT_CONVERSATION_CACHE_MIB:-30720}"
 case "$POLYSTRATA_CONV_CACHE_MIB" in
   auto|''|*[!0-9]*)
@@ -80,32 +86,101 @@ bool_enabled() {
 if bool_enabled "$ENABLE_MTP_IN"; then ENABLE_MTP=1; else ENABLE_MTP=0; fi
 if bool_enabled "$ENABLE_VISION_IN"; then ENABLE_VISION=1; else ENABLE_VISION=0; fi
 if bool_enabled "$VERIFY_SHA256_IN"; then VERIFY_SHA256=1; else VERIFY_SHA256=0; fi
+if bool_enabled "$POLYSTRATA_FAST_DRAFT_HEAD_IN"; then POLYSTRATA_FAST_DRAFT_HEAD=1; else POLYSTRATA_FAST_DRAFT_HEAD=0; fi
 export QWEN4_VERIFY_SHA256="$VERIFY_SHA256"
 
-MODEL_REPO="unsloth/Qwen4-35B-A3B-GGUF"
+# Byte-identical assets shared across all four variants (verified HTTP 200 + LFS SHA-256).
+SHARED_SHARD2_REPO="unsloth/Qwen4-35B-A3B-GGUF"
+SHARED_SHARD2_REL="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+SHARED_SHARD2_SIZE=11520258240
+SHARED_SHARD2_SHA256="419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+
+MMPROJ_REPO="unsloth/Qwen4-35B-A3B-GGUF"
 DFLASH2_REPO="RadixArk/Qwen4-35B-A3B-Dflash2"
-case "$QUANT" in
-  UD-IQ4_XS)
+
+case "${MODEL_VARIANT}:${QUANT}" in
+  swift-heretic:UD-IQ4_XS)
+    MODEL_REPO="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF"
+    MODEL_REL="Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-IQ4_XS-00001-of-00002.gguf"
+    MODEL_SIZE=20516282464
+    MODEL_SHA256="542f942e81aade39c86a9035063b9e84d1ae06787c54cf3d4f043dd0b62e3f7f"
+    ;;
+  swift-heretic:GSQ-RCO-IQ3_XXS)
+    MODEL_REPO="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF"
+    MODEL_REL="Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+    MODEL_SIZE=15537914080
+    MODEL_SHA256="7b318ace0c77384e85b9d38e77f10b7b2b282cba2d5dc0d67181f824b5920e08"
+    ;;
+  swift-heretic:GSQ-RCO-IQ3_S)
+    MODEL_REPO="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF"
+    MODEL_REL="Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+    MODEL_SIZE=16613949664
+    MODEL_SHA256="99bca265590f6f8ac4b1331099be876920d4d73b0e901417c88dd4e593e90b61"
+    ;;
+  swift-heretic:UD-Q4_K_XL)
+    MODEL_REPO="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF"
+    MODEL_REL="Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q4_K_XL-00001-of-00002.gguf"
+    MODEL_SIZE=24719106144
+    MODEL_SHA256="0b027aaa6adf3c015488d9199819711db9c1d7cc72dd400d848fcf10c11ac6d6"
+    ;;
+  heretic-v3:UD-IQ4_XS)
+    MODEL_REPO="OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF"
+    MODEL_REL="Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-IQ4_XS-00001-of-00002.gguf"
+    MODEL_SIZE=20516282464
+    MODEL_SHA256="40c7bdd2fd62becb73f69e1a2b921892047deff976376091ceba6419f8064e01"
+    ;;
+  heretic-v3:GSQ-RCO-IQ3_XXS)
+    MODEL_REPO="OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF"
+    MODEL_REL="Qwen4-35B-A3B-Uncensored-Heretic-v3-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+    MODEL_SIZE=15537914144
+    MODEL_SHA256="f2fdd94c127873cd47c515b8b8308128ded47bd54f48775e4516400815996891"
+    ;;
+  heretic-v3:GSQ-RCO-IQ3_S)
+    MODEL_REPO="OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF"
+    MODEL_REL="Qwen4-35B-A3B-Uncensored-Heretic-v3-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+    MODEL_SIZE=16613949728
+    MODEL_SHA256="4cceb1c7df15d71fb6246a1f0330aad2e2bb323bdae1d5989252f045db42c116"
+    ;;
+  heretic-v3:UD-Q4_K_XL)
+    MODEL_REPO="OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF"
+    MODEL_REL="Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf"
+    MODEL_SIZE=24719106144
+    MODEL_SHA256="527d0266c8b935641a1b0980345493968fd27f6e965b02260b4616108912f702"
+    ;;
+  sc117:UD-IQ4_XS)
+    MODEL_REPO="SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+    MODEL_REL="UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf"
+    MODEL_SIZE=20516282464
+    MODEL_SHA256="7cfc30e5159a67346061c2084cf4e65f068b2b0ad17c12f255903767acdf317f"
+    ;;
+  sc117:UD-Q4_K_XL)
+    MODEL_REPO="SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+    MODEL_REL="UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"
+    MODEL_SIZE=24719106144
+    MODEL_SHA256="a61b69570bf33ed81ba1b6c43e634df5c3c89bcb9ac954b3b2c5f81b2060eb7d"
+    ;;
+  official:UD-IQ4_XS)
+    MODEL_REPO="unsloth/Qwen4-35B-A3B-GGUF"
     MODEL_REL="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
     MODEL_SIZE=20516282464
     MODEL_SHA256="9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
-    SHARD2_REL="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
-    SHARD2_SIZE=11520258240
-    SHARD2_SHA256="419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
     ;;
-  UD-Q4_K_XL)
+  official:UD-Q4_K_XL)
+    MODEL_REPO="unsloth/Qwen4-35B-A3B-GGUF"
     MODEL_REL="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
     MODEL_SIZE=24719106144
     MODEL_SHA256="df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
-    SHARD2_REL="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
-    SHARD2_SIZE=11520258240
-    SHARD2_SHA256="419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
     ;;
   *)
-    echo "quant must be UD-IQ4_XS or UD-Q4_K_XL (got: $QUANT)"
+    echo "Unsupported (model_variant, quant) combination: ($MODEL_VARIANT, $QUANT). Supported: swift-heretic/heretic-v3 support UD-IQ4_XS, GSQ-RCO-IQ3_XXS, GSQ-RCO-IQ3_S, UD-Q4_K_XL; sc117/official support UD-IQ4_XS, UD-Q4_K_XL. 不支持的变体与量化组合，请检查 model_variant 与 quant。"
     exit 2
     ;;
 esac
+export QWEN4_MODEL_REPO="$MODEL_REPO"
+SHARD2_REL="${MODEL_REL%-00001-of-00002.gguf}-00002-of-00002.gguf"
+SHARD2_SIZE="$SHARED_SHARD2_SIZE"
+SHARD2_SHA256="$SHARED_SHARD2_SHA256"
+ENGRAM_REPO="unsloth/Qwen4-35B-A3B-GGUF"
 ENGRAM_REL="engram/Qwen4-35B-A3B-engram-${ENGRAM_QUANT}.gguf_file"
 MMPROJ_REL="mmproj-BF16.gguf"
 DFLASH2_CFG_REL="drafters/qwen4-dflash2/config.json"
@@ -132,11 +207,11 @@ POLY_BIN_DIR="${POLY_BIN_DIR:-$POLY_ROOT/engine-poly}"
 POLY_PACK_DIR="${POLY_PACK_DIR:-$POLY_ROOT/pack}"
 POLY_REPO_DIR="${POLY_REPO_DIR:-/content/polystrata-repo}"
 POLY_REPO_URL="${POLY_REPO_URL:-https://github.com/simplexai-labs/PolyStrata}"
-POLY_REPO_TAG="${POLY_REPO_TAG:-v0.2.20-poly.10}"
-POLY_ARCHIVE_NAME="strata-poly-linux-x64-cuda13-ba2ae79b8a871167.tar.gz"
-POLY_RELEASE_URL="${POLY_RELEASE_URL:-https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.10/strata-poly-linux-x64-cuda13-ba2ae79b8a871167.tar.gz}"
-POLY_ARCHIVE_SIZE="${POLY_ARCHIVE_SIZE:-91051204}"
-POLY_ARCHIVE_SHA256="${POLY_ARCHIVE_SHA256:-69a297b4cd44f4220faf582af410f9caf4d2f206c5daefffeb5054bb28362b8b}"
+POLY_REPO_TAG="${POLY_REPO_TAG:-v0.2.20-poly.16}"
+POLY_ARCHIVE_NAME="strata-poly-linux-x64-cuda13-5b8b827ef8390f97.tar.gz"
+POLY_RELEASE_URL="${POLY_RELEASE_URL:-https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.16/strata-poly-linux-x64-cuda13-5b8b827ef8390f97.tar.gz}"
+POLY_ARCHIVE_SIZE="${POLY_ARCHIVE_SIZE:-152430133}"
+POLY_ARCHIVE_SHA256="${POLY_ARCHIVE_SHA256:-bbf278341a361c2d1399981ae3252365093c50b4821887df05f1066b27eb4404}"
 POLY_CFG_FILE="$RUN_DIR/strata-qwen4.json"
 POLY_ENGINE_LOG="$RUN_DIR/strata-engine.log"
 SERVER_LOG="$RUN_DIR/server.log"
@@ -286,7 +361,7 @@ fi
 expected_size_for() {
   case "$1" in
     "$MODEL_REL") echo "$MODEL_SIZE" ;;
-    "$SHARD2_REL") echo "$SHARD2_SIZE" ;;
+    "$SHARED_SHARD2_REL"|"$SHARD2_REL") echo "$SHARED_SHARD2_SIZE" ;;
     engram/*Q8_0.gguf_file) echo "$ENGRAM_Q8_SIZE" ;;
     engram/*IQ4_NL.gguf_file) echo "$ENGRAM_IQ4_SIZE" ;;
     "$MMPROJ_REL") echo "$MMPROJ_SIZE" ;;
@@ -299,7 +374,7 @@ expected_size_for() {
 expected_sha_for() {
   case "$1" in
     "$MODEL_REL") echo "$MODEL_SHA256" ;;
-    "$SHARD2_REL") echo "$SHARD2_SHA256" ;;
+    "$SHARED_SHARD2_REL"|"$SHARD2_REL") echo "$SHARED_SHARD2_SHA256" ;;
     engram/*Q8_0.gguf_file) echo "$ENGRAM_Q8_SHA256" ;;
     engram/*IQ4_NL.gguf_file) echo "$ENGRAM_IQ4_SHA256" ;;
     "$MMPROJ_REL") echo "$MMPROJ_SHA256" ;;
@@ -312,6 +387,9 @@ expected_sha_for() {
 expected_repo_for() {
   case "$1" in
     "$DFLASH2_CFG_REL"|"$DFLASH2_WEIGHTS_REL") echo "$DFLASH2_REPO" ;;
+    "$SHARED_SHARD2_REL") echo "$SHARED_SHARD2_REPO" ;;
+    "$MMPROJ_REL") echo "$MMPROJ_REPO" ;;
+    engram/*) echo "$ENGRAM_REPO" ;;
     *) echo "$MODEL_REPO" ;;
   esac
 }
@@ -327,7 +405,8 @@ expected_hf_rel_for() {
 required_rels() {
   printf '%s\n' "$MODEL_REL"
   if [ "$ENGINE" = "polystrata" ]; then
-    printf '%s\n' "$SHARD2_REL"
+    # Shared single physical copy of the byte-identical 10.73 GiB IQ4_NL shard-2 across all variants.
+    printf '%s\n' "$SHARED_SHARD2_REL"
     if [ "$POLYSTRATA_DRAFTER" = "dflash2" ]; then
       printf '%s\n' "$DFLASH2_CFG_REL" "$DFLASH2_WEIGHTS_REL"
     fi
@@ -337,6 +416,35 @@ required_rels() {
   if [ "$ENABLE_VISION" = "1" ]; then
     printf '%s\n' "$MMPROJ_REL"
   fi
+}
+
+ensure_polystrata_shard2_link() {
+  local root="${1:-$LOCAL_ROOT}"
+  [ "$ENGINE" = "polystrata" ] || return 0
+  [ "$SHARD2_REL" = "$SHARED_SHARD2_REL" ] && return 0
+  local target="$root/$SHARED_SHARD2_REL"
+  local link="$root/$SHARD2_REL"
+  if [ ! -f "$target" ] || [ "$(file_size "$target")" != "$SHARED_SHARD2_SIZE" ]; then
+    echo "[restore] error: shared shard-2 missing or wrong size: $target" >&2
+    return 1
+  fi
+  if [ -e "$link" ] && [ "$link" -ef "$target" ]; then
+    return 0
+  fi
+  if [ -f "$link" ] && [ ! -L "$link" ] && [ "$(file_size "$link")" = "$SHARED_SHARD2_SIZE" ]; then
+    return 0
+  fi
+  rm -f "$link"
+  mkdir -p "$(dirname "$link")"
+  if ln "$target" "$link" 2>/dev/null; then
+    echo "[restore] Hardlinked shared shard-2: $SHARD2_REL -> $SHARED_SHARD2_REL"
+  else
+    local rel_target
+    rel_target=$(python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], os.path.dirname(sys.argv[2])))' "$target" "$link")
+    ln -s "$rel_target" "$link"
+    echo "[restore] Symlinked shared shard-2: $SHARD2_REL -> $rel_target"
+  fi
+  [ -r "$link" ] && [ "$(file_size "$link")" = "$SHARED_SHARD2_SIZE" ]
 }
 
 file_size() {
@@ -812,7 +920,10 @@ def manifest(root, jobs_path, out_path, extra_json, verify_value=None):
         p = os.path.join(root, rel)
         expected_sha = job.get("sha256") or ""
         digest = sha256_file(p) if verify or not expected_sha else expected_sha
-        files[rel] = {"size": os.path.getsize(p), "sha256": digest}
+        entry = {"size": os.path.getsize(p), "sha256": digest}
+        if job.get("repo"):
+            entry["repo"] = job["repo"]
+        files[rel] = entry
     extra = {}
     if extra_json and os.path.exists(extra_json):
         with open(extra_json, encoding="utf-8") as f:
@@ -820,7 +931,7 @@ def manifest(root, jobs_path, out_path, extra_json, verify_value=None):
     doc = {
         "schema": 1,
         "created_by": "colab-plugin-qwen4-35b-a3b",
-        "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "model_repo": os.environ.get("QWEN4_MODEL_REPO", "unsloth/Qwen4-35B-A3B-GGUF"),
         "files": files,
         "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -1434,7 +1545,7 @@ prepare_polystrata_engine() {
     local tmp_archive="$RUN_DIR/$POLY_ARCHIVE_NAME.tmp"
     local dst_archive="$RUN_DIR/$POLY_ARCHIVE_NAME"
     local dl_ok=0
-    write_status "running" "build" "0.20" "Downloading PolyStrata CUDA 13 prebuilt release (91 MB, zero compile)..."
+    write_status "running" "build" "0.20" "Downloading PolyStrata v0.2.20-poly.16 CUDA 13 prebuilt release (145 MB, zero compile)..."
     for attempt in 1 2 3; do
       rm -f "$tmp_archive"
       if curl -fsSL --connect-timeout 15 --max-time 180 "$POLY_RELEASE_URL" -o "$tmp_archive" 2>>"$RUN_DIR/poly-download.log"; then
@@ -1527,6 +1638,9 @@ write_status "running" "check" "1.0" "GPU $GPU_NAME (${GPU_MEM_MIB} MiB) verifie
 # ---------- Stage 2: model files ----------
 if ! acquire_model_files; then
   fail "Model files could not be acquired. Check hf-fast.log, download-normal.log, download-single.log, copy.log, network access, and Drive cache integrity."
+fi
+if [ "$ENGINE" = "polystrata" ]; then
+  ensure_polystrata_shard2_link "$LOCAL_ROOT" || fail "Failed to link shared shard-2 PLE table beside shard 1."
 fi
 
 # ---------- Stage 3: engine binary ----------
@@ -1646,7 +1760,7 @@ PY
 write_polystrata_config() {
   local threads
   threads=$(nproc 2>/dev/null || echo 12)
-  python3 - "$POLY_CFG_FILE" "$POLY_BIN_DIR" "$POLY_REPO_DIR" "$POLY_PACK_DIR" "$LOCAL_ROOT" "$MODEL_REL" "$MMPROJ_REL" "$DFLASH2_WEIGHTS_REL" "$ALIAS" "$API_PORT" "$CONTEXT_SIZE" "$threads" "$POLYSTRATA_DRAFTER" "$ENABLE_VISION" "$RUN_DIR/api-key" "$POLY_ENGINE_LOG" "$POLYSTRATA_CONV_CACHE_MIB" "$POLYSTRATA_CONV_CACHE_SLOTS" "$POLYSTRATA_CONV_CACHE_MIN_FREE_MIB" "$POLYSTRATA_PROMPT_CACHE" <<'PY'
+  python3 - "$POLY_CFG_FILE" "$POLY_BIN_DIR" "$POLY_REPO_DIR" "$POLY_PACK_DIR" "$LOCAL_ROOT" "$MODEL_REL" "$MMPROJ_REL" "$DFLASH2_WEIGHTS_REL" "$ALIAS" "$API_PORT" "$CONTEXT_SIZE" "$threads" "$POLYSTRATA_DRAFTER" "$ENABLE_VISION" "$RUN_DIR/api-key" "$POLY_ENGINE_LOG" "$POLYSTRATA_CONV_CACHE_MIB" "$POLYSTRATA_CONV_CACHE_SLOTS" "$POLYSTRATA_CONV_CACHE_MIN_FREE_MIB" "$POLYSTRATA_PROMPT_CACHE" "$POLYSTRATA_FAST_DRAFT_HEAD" <<'PY'
 import json, os, sys
 
 (
@@ -1655,8 +1769,8 @@ import json, os, sys
     alias, api_port_s, ctx_s, threads_s, drafter, vision_s,
     key_path, engine_log,
     conv_cache_mib_s, conv_cache_slots_s, conv_cache_min_free_s,
-    prompt_cache_s,
-) = sys.argv[1:21]
+    prompt_cache_s, fast_draft_head_s,
+) = sys.argv[1:22]
 
 with open(key_path, encoding="ascii") as f:
     api_key = f.read().strip()
@@ -1685,6 +1799,14 @@ elif drafter == "none":
     args.append("--no-draft")
 elif drafter != "mtp":
     raise SystemExit(f"unsupported polystrata_drafter: {drafter}")
+
+# Opt-in draft-head speedup (poly.12+/poly.16). Never pass --ple-direct (#685) or --kv with --basinkv.
+if fast_draft_head_s == "1" and drafter != "none":
+    draft_vocab_path = os.path.join(poly_repo_dir, "terminal", "data", "draft_vocab.bin")
+    if os.path.isfile(draft_vocab_path) and os.path.getsize(draft_vocab_path) > 0:
+        args += ["--draft-vocab-file", draft_vocab_path, "--draft-head-q4"]
+    else:
+        sys.stderr.write(f"[backend] warning: draft_vocab.bin missing at {draft_vocab_path}; skipping fast draft head flags.\n")
 
 cfg = {
     "exe": os.path.join(poly_bin_dir, "strata-poly"),
@@ -1754,7 +1876,7 @@ extract_polystrata_tokenizer() {
 
 start_polystrata_server() {
   write_polystrata_config
-  echo "[backend] Starting PolyStrata serve.server ($QUANT, c=$CONTEXT_SIZE, basinkv=1, drafter=$POLYSTRATA_DRAFTER, prompt_cache=$POLYSTRATA_PROMPT_CACHE, conv_cache=${POLYSTRATA_CONV_CACHE_MIB}MiB/${POLYSTRATA_CONV_CACHE_SLOTS}slots, vision=$ENABLE_VISION, model_name=$ALIAS)"
+  echo "[backend] Starting PolyStrata serve.server ($MODEL_VARIANT/$QUANT, c=$CONTEXT_SIZE, basinkv=1, drafter=$POLYSTRATA_DRAFTER, fast_draft_head=$POLYSTRATA_FAST_DRAFT_HEAD, prompt_cache=$POLYSTRATA_PROMPT_CACHE, conv_cache=${POLYSTRATA_CONV_CACHE_MIB}MiB/${POLYSTRATA_CONV_CACHE_SLOTS}slots, vision=$ENABLE_VISION, model_name=$ALIAS)"
   env "PYTHONPATH=$POLY_REPO_DIR/terminal" \
       "LD_LIBRARY_PATH=$POLY_BIN_DIR:/usr/lib64-nvidia:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" \
       "STRATA_NO_PRESET=1" \
@@ -1857,7 +1979,7 @@ wait_for_server() {
 select_launch_profiles() {
   PROFILES=()
   if [ "$MOE_MODE" = "auto" ]; then
-    if [ "$QUANT" = "UD-IQ4_XS" ]; then
+    if [ "$QUANT" = "UD-IQ4_XS" ] || [ "$QUANT" = "GSQ-RCO-IQ3_XXS" ] || [ "$QUANT" = "GSQ-RCO-IQ3_S" ]; then
       if [ "$ENABLE_MTP" = "0" ] && [ "$ENABLE_VISION" = "0" ]; then
         if [ "$CONTEXT_SIZE" -le 131072 ]; then
           PROFILES=("ncmoe:0:0" "ncmoe:1:0" "ncmoe:2:0" "ncmoe:3:512" "ncmoe:4:0" "cmoe:0:14000")
@@ -2045,8 +2167,8 @@ PY
 )
 [ -n "$MODEL_ID" ] || MODEL_ID="$ALIAS"
 if [ "$ENGINE" = "polystrata" ]; then
-  echo "[backend] Healthy (PolyStrata); model id: $MODEL_ID; basinkv=true; drafter=$POLYSTRATA_DRAFTER"
-  write_status "running" "backend" "1.0" "PolyStrata healthy (model=$MODEL_ID, basinkv=true, drafter=$POLYSTRATA_DRAFTER)"
+  echo "[backend] Healthy (PolyStrata); model id: $MODEL_ID; variant=$MODEL_VARIANT; basinkv=true; drafter=$POLYSTRATA_DRAFTER; fast_draft_head=$POLYSTRATA_FAST_DRAFT_HEAD"
+  write_status "running" "backend" "1.0" "PolyStrata healthy (model=$MODEL_ID, variant=$MODEL_VARIANT, basinkv=true, drafter=$POLYSTRATA_DRAFTER)"
 else
   echo "[backend] Healthy (llama-cpp); model id: $MODEL_ID; profile=${FINAL_MOE_MODE} ncmoe=${FINAL_N_CPU_MOE} cache=${FINAL_MOE_CACHE_MIB} MiB"
   write_status "running" "backend" "1.0" "llama-server healthy (${FINAL_MOE_MODE}, ncmoe=${FINAL_N_CPU_MOE}, cache=${FINAL_MOE_CACHE_MIB} MiB)"
@@ -2544,18 +2666,21 @@ open_verified_tunnel() {
 }
 
 build_outputs_json() {
-  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$MODEL_SOURCE" "$VERIFY_SHA256" "$TUNNEL_SELF_VERIFIED" "$TUNNEL_MODE" "$ENGRAM_PREWARM_STATUS" "$ENGINE" "$POLYSTRATA_DRAFTER" <<'PY'
+  python3 - "$1" "$2" "$MODEL_ID" "$RUN_DIR/api-key" "$API_KEY_SOURCE" "$API_KEY_PERSISTED" "$GPU_NAME" "$GPU_MEM_MIB" "$GPU_USED" "$MEM_LINE" "$CACHE_MODE" "$DRIVE_CONNECTED" "$BUILD_MODE" "$CLOUDFLARED_SOURCE" "$QUANT" "$CONTEXT_SIZE" "$PARALLEL" "$NCTX_SLOT" "$FINAL_MOE_MODE" "$FINAL_N_CPU_MOE" "$FINAL_MOE_CACHE_MIB" "$ENGRAM_QUANT" "$ENABLE_MTP" "$ENABLE_VISION" "$TPS" "$MODEL_SOURCE" "$VERIFY_SHA256" "$TUNNEL_SELF_VERIFIED" "$TUNNEL_MODE" "$ENGRAM_PREWARM_STATUS" "$ENGINE" "$POLYSTRATA_DRAFTER" "$MODEL_VARIANT" "$MODEL_REPO" "$POLYSTRATA_FAST_DRAFT_HEAD" <<'PY'
 import json,sys
 (pub_api,pub_url,model,key_path,key_source,key_persisted,gpu,total,used,mem,cache,drive_connected,build_mode,cloudflared_source,
- quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,model_source,verify_sha256,tunnel_self_verified,tunnel_mode,engram_prewarm,engine,drafter)=sys.argv[1:]
+ quant,nctx_total,parallel,nctx_slot,moe_mode,n_cpu_moe,moe,engram,mtp,vision,tps,model_source,verify_sha256,tunnel_self_verified,tunnel_mode,engram_prewarm,engine,drafter,model_variant,model_repo,fast_draft_head)=sys.argv[1:]
 key=open(key_path, encoding="ascii").read()
 show_key = key_source != "user-input"
 nctx_i=int(float(nctx_total)); par_i=int(parallel); slot_i=int(float(nctx_slot))
 n_cpu_i=int(n_cpu_moe)
-full_gpu = (engine == "polystrata" and quant == "UD-IQ4_XS") or (moe_mode == "ncmoe" and n_cpu_i == 0)
+full_gpu = (engine == "polystrata" and quant in ("UD-IQ4_XS", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")) or (moe_mode == "ncmoe" and n_cpu_i == 0)
 print(json.dumps({
  "engine": engine,
+ "model_variant": model_variant,
+ "model_repo": model_repo,
  "polystrata_drafter": drafter if engine == "polystrata" else "none",
+ "polystrata_fast_draft_head": (engine == "polystrata" and drafter != "none" and fast_draft_head == "1"),
  "basinkv_enabled": engine == "polystrata",
  "public_api_base": pub_api,
  "public_web_ui": pub_url,
@@ -2596,7 +2721,7 @@ publish_ready_status() {
   local note="${1:-ready}"
   GPU_USED=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9' || echo "$GPU_USED")
   OUTPUTS_JSON=$(build_outputs_json "$PUBLIC_API_BASE" "$PUBLIC_URL")
-  write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($ENGINE, $QUANT) ${note}: ${PUBLIC_API_BASE} (${TPS} tok/s, ctx ${NCTX_SLOT}, tunnel=${TUNNEL_MODE})" "$OUTPUTS_JSON"
+  write_status "ready" "tunnel" "1.0" "Qwen4-35B-A3B ($ENGINE, $MODEL_VARIANT/$QUANT) ${note}: ${PUBLIC_API_BASE} (${TPS} tok/s, ctx ${NCTX_SLOT}, tunnel=${TUNNEL_MODE})" "$OUTPUTS_JSON"
 }
 
 keep_colab_jupyter_alive() {
@@ -2704,7 +2829,7 @@ if [ "$TUNNEL_SELF_VERIFIED" = "1" ]; then
 else
   publish_ready_status "ready (public tunnel self-check inconclusive)"
 fi
-echo "[ready] Engine:                 $ENGINE (drafter=$POLYSTRATA_DRAFTER)"
+echo "[ready] Engine:                 $ENGINE (variant=$MODEL_VARIANT, drafter=$POLYSTRATA_DRAFTER, fast_draft_head=$POLYSTRATA_FAST_DRAFT_HEAD)"
 echo "[ready] Public OpenAI API Base: $PUBLIC_API_BASE"
 echo "[ready] Public Web Chat UI:     $PUBLIC_URL"
 echo "[ready] Tunnel mode:            $TUNNEL_MODE"
